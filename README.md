@@ -1,456 +1,107 @@
-# GRIP - Glove Rejection and Inspection Process
+﻿# GRIP - Glove Rejection and Inspection System
 
-## Current Project Status
+GRIP is a research prototype that detects gloves on a conveyor, identifies individual glove passages, and classifies each accepted glove as **LEFT** or **RIGHT**. It includes a standalone Python Factory Live GUI, a local browser workstation, and an optional native Windows desktop application.
 
-GRIP is an active engineering research prototype for automated glove inspection on a conveyor belt.
+**Status:** Prototype / research system, not an industrial safety-certified controller. Use recorded videos and **SHADOW** mode before any attended hardware testing.
 
-The project has progressed through several computer-vision approaches, including:
+## Quick start on Windows
 
-1. YOLO glove detection
-2. direct left/right YOLO classification
-3. crop-based CNN classification
-4. YOLO-pose/keypoint experiments
-5. YOLO11n three-class detection
-6. current two-stage vision pipeline: YOLO11n-Seg + event processing + MobileNetV3-Small
+Install **Git** and **Python 3.10+ (64-bit)**, then open **PowerShell** in VS Code:
 
-The current architecture intentionally separates:
+```powershell
+git clone https://github.com/Abdul-Rahman-bme/Glove-Rejection-Inspection-System.git
+cd Glove-Rejection-Inspection-System\current_pipeline
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[all]"
+```
 
-- Layer 1: glove localisation and segmentation
-- Layer 2: left/right chirality classification
+For NVIDIA GPU use, install a compatible **CUDA-enabled PyTorch** build from the [PyTorch installation guide](https://pytorch.org/get-started/locally/) and verify:
 
-This avoids forcing the detector to learn glove handedness and allows the same accepted glove crop to be classified exactly once per physical passage.
+```powershell
+.\.venv\Scripts\python.exe -c "import torch; print('CUDA available:', torch.cuda.is_available())"
+```
 
----
+### 1. Get the two trained models
 
-## Current Vision Pipeline
+The **selected current models** are not stored in Git. After an authorized checkpoint release has been published, download them from [Releases](https://github.com/Abdul-Rahman-bme/Glove-Rejection-Inspection-System/releases) or obtain the approved checkpoints from the project maintainers.
 
-Camera / recorded conveyor video
-    |
-    v
-Camera-specific ROI
-    |
-    v
-YOLO11n-Seg
-single class: glove
-    |
-    v
-Valid segmentation mask
-+ tight mask bounding box
-    |
-    v
-Physical-size filtering
-    |
-    v
-Trigger-zone eligibility
-    |
-    v
-Trigger-aware PassageProcessor
-    |
-    v
-Temporal confirmation
-association
-best-frame selection
-    |
-    v
-Canonical event crop
-tight bbox + aspect-preserving letterbox
-256 x 256
-    |
-    v
-MobileNetV3-Small
-left / right classifier
-    |
-    v
-Final chirality decision
+Place them at these exact paths relative to `current_pipeline/`:
 
-A core design requirement is:
+```text
+checkpoints/production/layer1_glove_seg.pt    # YOLO26s segmentation
+checkpoints/production/layer2_chirality.pt    # DINOv3 ConvNeXt-Tiny chirality
+```
 
-One physical glove passage should produce one accepted event and one classifier call.
+If the release includes `SHA256SUMS.txt`, verify the model hashes. Once the model assets have been uploaded to a tagged Release, this helper can download and verify them:
 
-The same crop-generation logic is used for dataset extraction and intended deployment to reduce train/deployment mismatch.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\download_grip_models.ps1
+```
 
----
+**Until those assets are released, the downloader will return a download error.** A source-code checkout alone cannot perform trained-model inference.
 
-## Layer 1 - YOLO11n-Seg Glove Detector V2
+### 2. Start the latest Factory Live V6 Python GUI
 
-The current detector is a single-class glove instance-segmentation model.
+From `current_pipeline/`:
 
-It does not classify left/right handedness.
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+& .\.venv\Scripts\python.exe .\tools\Final\factory_live_v6_media_foundation.py
+```
 
-### Validation Set
+In the GUI, choose `configs/factory_v6.yaml`, the two checkpoints above, and a **recorded video** to test first. Confirm camera/ROI settings, model selection and LEFT/RIGHT results. Keep serial and actuation disconnected for initial tests.
 
-- 64 validation images
-- 95 glove instances
+### 3. Start the browser workstation (website)
 
-### Validation Results
+From `current_pipeline/`:
 
-| Metric | Bounding Box | Segmentation Mask |
-|---|---:|---:|
-| Precision | 0.981 | 0.986 |
-| Recall | 0.895 | 0.905 |
-| mAP@0.50 | 0.963 | 0.966 |
-| mAP@0.50:0.95 | 0.913 | 0.906 |
+```powershell
+& .\.venv\Scripts\python.exe -m glove_chirality.web_app --no-browser
+```
 
-Training stopped at epoch 68 through early stopping, with the best checkpoint obtained at epoch 48.
+Open **http://127.0.0.1:8765** on the computer running the program. This is a **local website**, not a permanently hosted public site. The browser provides Factory Live, extraction, training, inference, model comparison and diagnostics.
 
-These values describe detector validation performance only. They are not end-to-end factory-system accuracy.
+The legacy Tk desktop interface is also available:
 
-Selected detector results are stored under:
+```powershell
+& .\.venv\Scripts\python.exe -m glove_chirality.gui
+```
 
-results/current/detector_yolo11n_seg_v2/
+### 4. VS Code port forwarding
 
----
+If the program runs on a **remote machine opened through VS Code Remote-SSH / a tunnel**:
 
-## Passage Processing
+1. Start the browser workstation on the remote machine.
+2. In VS Code, open **View > Terminal > Ports** (or search **Ports: Focus on Ports View** in the Command Palette).
+3. Select **Forward a Port**, enter `8765` and keep visibility **Private**.
+4. Open the forwarded address in your own browser. If a Host/Origin validation error occurs, do **not** disable the workstation's security checks; access it on the host using `http://127.0.0.1:8765` instead.
 
-Detection alone is not enough for conveyor operation because the same physical glove may appear across many consecutive frames.
+For **read-only viewing** by a second device on a trusted private LAN, use:
 
-The current pipeline therefore uses a trigger-aware passage processor that performs:
+```powershell
+& .\.venv\Scripts\python.exe -m glove_chirality.web_app --lan --no-browser
+```
 
-- temporal confirmation
-- detection association
-- best-frame selection
-- missing-frame exit logic
-- cooldown handling
-- multiple-detection rejection
-- trigger-zone eligibility
-- physical-size filtering
+This starts a separate read-only viewer (usually port `8766`) with its own viewer URL/QR and access token. If a VS Code tunnel can reach the viewer, forward only its read-only port for remote observers, keep visibility **Private**, and preserve the viewer token. Do **not** publicly forward the controller port `8765`, expose actuator controls, or set a forwarded port to Public. Port forwarding is not required when running VS Code locally on the same Windows PC.
 
-This stage converts a stream of frame-level detections into a single accepted glove event.
+### 5. Optional native Qt workstation
 
----
+The native C++/Qt GUI is a separate program and needs a Windows build. See [Native desktop build](current_pipeline/docs/NATIVE_DESKTOP.md). It is **not** installed automatically by the Python commands above.
 
-## Canonical Crop Generation
+## Project structure
 
-For each accepted passage:
+- [`current_pipeline/`](current_pipeline/) - latest shared source, GUIs, configurations and tests
+- [`current_pipeline/docs/FACTORY_V6_QUICKSTART.md`](current_pipeline/docs/FACTORY_V6_QUICKSTART.md) - expanded V6 setup/troubleshooting
+- [`current_pipeline/docs/TODAY_WORKSTATION.md`](current_pipeline/docs/TODAY_WORKSTATION.md) - factory testing workflow
+- [`Camera_Mount_setup/`](Camera_Mount_setup/) - camera enclosure work
+- [`results/`](results/) - historical experiments and selected evidence
+- [`Documentation/`](Documentation/) - project documentation
 
-1. select the best source frame
-2. use the tight detector bounding box
-3. preserve the glove aspect ratio
-4. letterbox the crop
-5. produce a 256 x 256 canonical event image
+## Technical summary
 
-The classifier then receives a resized 224 x 224 input.
+Camera/video -> single-class glove segmentation -> temporal passage tracking and one crop per accepted passage -> LEFT/RIGHT classifier -> event result. Empty frames, partial gloves and simultaneous gloves require explicit handling. Automated software tests do not establish factory accuracy or rejector safety.
 
-The same crop-generation function is used for:
+## Usage, data and license notes
 
-- classifier dataset extraction
-- intended deployment inference
-
-This is important because using different crop logic during training and deployment can create avoidable domain mismatch.
-
----
-
-## Layer 2 - MobileNetV3-Small Chirality Classifier V1
-
-The current Layer-2 baseline is a pretrained MobileNetV3-Small classifier.
-
-### Training Dataset
-
-| Class | Crops |
-|---|---:|
-| Left | 3094 |
-| Right | 577 |
-| Total | 3671 |
-
-Class-weighted cross-entropy was used to compensate for the numerical class imbalance.
-
-Horizontal flipping was disabled because mirroring a glove changes chirality.
-
-### Validation Dataset
-
-| Class | Crops |
-|---|---:|
-| Left | 351 |
-| Right | 301 |
-| Total | 652 |
-
-### Best-Epoch Validation Results
-
-| Metric | Value |
-|---|---:|
-| Accuracy | 0.9985 |
-| Macro Recall | 0.9986 |
-| Macro F1 | 0.9985 |
-| Left Recall | 0.9972 |
-| Right Recall | 1.0000 |
-
-### Confusion Matrix
-
-| True / Predicted | Left | Right |
-|---|---:|---:|
-| Left | 350 | 1 |
-| Right | 0 | 301 |
-
-Only one validation crop was misclassified.
-
-However, 99.85% must not be presented as final factory accuracy.
-
-The validation set was used during model selection, and the current dataset does not yet provide enough independent recording-session diversity for a strong production-generalisation claim.
-
-Selected classifier results are stored under:
-
-results/current/chirality_mobilenet_v1/
-
----
-
-## Classifier Diagnostic Analysis
-
-The single validation error was investigated using several interpretability and ablation methods.
-
-### Grad-CAM
-
-Grad-CAM was used to inspect class-sensitive spatial regions.
-
-Because Grad-CAM is coarse and class-dependent, it was not treated as proof of a particular shortcut.
-
-### Occlusion Sensitivity
-
-A causal occlusion test showed that masking regions around the finger/thumb geometry produced the largest reduction in the incorrect right prediction.
-
-For the strongest tested patch:
-
-P(right): approximately 0.826 -> 0.026
-
-This suggests the wrong prediction depended strongly on glove geometry rather than simply on background appearance.
-
-### Validation-Wide Region Ablation
-
-| Ablated Region | Accuracy | Left Recall | Right Recall |
-|---|---:|---:|---:|
-| Original | 0.9985 | 0.9972 | 1.0000 |
-| Finger side | 0.9647 | 0.9886 | 0.9369 |
-| Cuff side | 0.9939 | 0.9915 | 0.9967 |
-| Centre | 0.9617 | 0.9886 | 0.9302 |
-| Top background | 0.9985 | 0.9972 | 1.0000 |
-| Bottom background | 0.9985 | 0.9972 | 1.0000 |
-
-The current classifier is substantially more sensitive to glove geometry than to the tested top/bottom background regions.
-
-This is encouraging, but it does not prove that every possible visual shortcut has been eliminated.
-
-Diagnostic files are stored under:
-
-results/current/chirality_mobilenet_v1/diagnostics/
-
----
-
-## Current Limitations
-
-The current system is not yet claimed to be production-ready.
-
-Important limitations include:
-
-- the classifier training data are not sufficiently diverse across independent right-hand sessions
-- current validation data come from the same general acquisition period
-- the current validation set was used for model selection
-- camera-specific ROI and trigger geometry must be calibrated for the actual deployment camera
-- detector metrics do not directly measure end-to-end rejection performance
-- classifier confidence values are not necessarily calibrated probabilities
-- new independent conveyor recordings are required for a proper locked final test
-
-These limitations are the reason the project is moving toward a new multi-session dataset before selecting a final Layer-2 architecture.
-
----
-
-## Next Dataset and Model Evaluation
-
-The next data-collection stage is designed around independent recording sessions, not random adjacent frames.
-
-Each useful session should contain both left and right gloves under the same recording conditions so that glove class is not confounded with recording session.
-
-The new dataset will include variation such as:
-
-- different recording sessions
-- normal lane assignments and lane swaps
-- different times of day
-- natural lighting changes
-- glove placement and rotation variation
-- different glove batches where available
-- normal production variation
-
-A session-level split will be used for:
-
-- training
-- validation
-- locked testing
-
-Candidate Layer-2 models may include:
-
-- MobileNetV3-Small
-- ResNet18
-- ConvNeXtV2-Pico
-- Swin-T
-- DINOv3 ConvNeXt-Tiny
-
-All candidate models should use the same canonical crops and the same session-level evaluation protocol.
-
-The current MobileNetV3-Small remains the baseline until another model demonstrates better performance on independent data.
-
----
-
-## Repository Structure
-
-Glove-Rejection-Inspection-System/
-|
-|-- README.md
-|-- current_pipeline/
-|   |-- configs/
-|   |-- docs/
-|   |-- models/
-|   |-- scripts/
-|   |-- src/
-|   |-- tests/
-|   |-- tools/
-|   `-- ...
-|
-|-- results/
-|   |-- current/
-|   |   |-- detector_yolo11n_seg_v2/
-|   |   `-- chirality_mobilenet_v1/
-|   |
-|   `-- legacy/
-|       |-- 2026-06-28_yolo_pose/
-|       |-- 2026-06-30_workflow/
-|       |-- 2026-07-01_yolo_3class/
-|       |-- old_test_outputs/
-|       `-- trial_1/
-|
-|-- Camera_Mount_setup/
-|-- Codes/
-|-- Documentation/
-`-- References/
-
----
-
-## Development History
-
-Earlier GRIP approaches are preserved under:
-
-results/legacy/
-
-These include:
-
-### June 28 - YOLO Pose
-
-Keypoint-based glove pose experiments.
-
-Main limitation:
-
-- empty gloves are highly deformable
-- fingers and thumbs are frequently hidden
-- keypoint visibility is inconsistent
-- pose alone was not robust enough for the immediate factory requirement
-
-### June 30 - Keypoint / Annotation Workflow
-
-Development of annotation tools and pose-related workflow experiments.
-
-### July 1 - YOLO11n Three-Class Detection
-
-Direct detector classes:
-
-left_glove
-right_glove
-unclear_glove
-
-This provided a useful prototype but was later replaced by the current modular architecture.
-
-The current design separates glove detection from chirality classification because this gives better control over event processing, crop generation, classifier evaluation, and future model replacement.
-
----
-
-## Results Policy
-
-The repository intentionally stores only selected experiment evidence.
-
-Included:
-
-- important metric CSV files
-- training configuration summaries
-- confusion matrices
-- precision/recall/F1 curves
-- selected diagnostic visualisations
-- interpretability and ablation results
-
-Not included:
-
-- raw conveyor videos
-- full extracted datasets
-- temporary frame dumps
-- complete virtual environments
-- caches
-- repeated model checkpoints
-- large temporary inference outputs
-
-Raw recordings and large datasets are maintained separately from GitHub.
-
----
-
-## Model Checkpoints
-
-The current main checkpoints are:
-
-yolo11n_seg_glove_final_v2.pt
-chirality_mobilenet_v3_small_aug27_v1.pt
-
-Model binaries should preferably be distributed through a dedicated release or model-artifact mechanism instead of being repeatedly duplicated inside the Git repository.
-
----
-
-## Pipeline Source
-
-The current pipeline is maintained as a dedicated development repository and imported into this project repository under:
-
-current_pipeline/
-
-This allows the project repository to preserve:
-
-- project history
-- current results
-- documentation
-- hardware-related work
-- research evolution
-
-while the development repository remains focused on the reusable vision pipeline itself.
-
----
-
-## Long-Term System Goal
-
-The full GRIP system is intended to evolve toward:
-
-Camera
-  |
-  v
-Vision inspection pipeline
-  |
-  v
-Glove event + chirality decision
-  |
-  v
-Reject / accept decision
-  |
-  v
-Robot-control interface
-  |
-  v
-SCARA rejection mechanism
-
-The current development priority is to establish reliable computer-vision performance before integrating the final robot-rejection stage.
-
----
-
-## Current Priority
-
-The next major milestone is:
-
-Collect a more diverse multi-session conveyor dataset, train and compare multiple Layer-2 classifiers under the same protocol, and evaluate them on an untouched session-level test set.
-
-Only after that evaluation should the project decide whether MobileNetV3-Small remains the final classifier or should be replaced.
-
----
-
-## Notes
-
-This repository documents an active engineering research project. Results and architecture may change as additional independent conveyor data are collected and evaluated.
+This repository is public. Do not upload factory footage, private training data, industrial credentials, or model checkpoints without authorization. Source-code and pretrained-weight licenses are distinct: check Ultralytics and DINOv3 terms, and any applicable collaboration/technology-transfer agreements, before redistributing or deploying models. Physical actuation requires attended validation and a working emergency stop.

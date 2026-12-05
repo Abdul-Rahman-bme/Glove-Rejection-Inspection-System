@@ -146,11 +146,14 @@ class YoloDetector(GloveDetector):
 
         options: dict[str, object] = {
             "conf": self.config.yolo_confidence,
-            "iou": self.config.yolo_iou,
             "imgsz": self.config.yolo_imgsz,
             "max_det": self.config.yolo_max_det,
             "verbose": False,
         }
+        if self.config.yolo_nms:
+            options["iou"] = self.config.yolo_iou
+        else:
+            options["nms"] = False
         if self.config.yolo_half:
             if getattr(self, "_supports_quantize", False):
                 options["quantize"] = 16
@@ -228,6 +231,15 @@ class YoloDetector(GloveDetector):
         )
         self.last_diagnostics = diagnostics
         return detections, diagnostics
+
+    def tracking_partials(self) -> list[Detection]:
+        """Small edge boxes may keep a track. Oversized blobs must not move one."""
+        maximum = self.config.yolo_max_box_area_ratio
+        return [
+            item.detection
+            for item in self.last_diagnostics.size_rejected
+            if item.box_area_ratio <= maximum
+        ]
 
     def warmup(self, frame: np.ndarray) -> None:
         self.detect(frame)

@@ -27,6 +27,49 @@ adapters around that same detector, gate, state machine, frame selector, and cro
 Live mode does not contain a simplified crop implementation and never classifies every
 frame.
 
+## Realtime stage rate
+
+The live runtime separates three logical layers and keeps display work off their
+critical paths:
+
+```text
+capture -> Layer 1: segmentation -> bounded frame/detection FIFO (2)
+                                  -> Layer 2: ordered passage state + crop
+                                  -> bounded passage FIFO -> Layer 3: classify/output
+                                            |
+                              latest-only observer: preview, metrics, reports
+```
+
+1. Capture keeps the newest live frames; sequential video playback remains lossless.
+2. Layer 1 owns detector inference/output preparation, not tracking or crop creation.
+   Its immutable packet couples the source frame, index/time, detections, partials,
+   latency and that frame's diagnostics. A full detection FIFO applies backpressure;
+   it does not silently discard already-detected observations.
+3. Layer 2 is the sole ordered `PassageProcessor` owner in the session worker. It
+   preserves the same association, directional crossing, candidate selection and
+   canonical crop used by offline extraction. It never waits for a frame callback.
+4. Layer 3 classifies once per accepted passage and owns event/output callbacks.
+   Rejected and PREVIEW-mode outcomes also pass through this worker, keeping disk
+   and crop-preview encoding out of Layer 2. `classifier_queue_size` defaults to 8;
+   saturation raises an explicit event-ID fault and stops/disarms the session rather
+   than silently losing a passage or allowing unbounded memory growth.
+5. Frame/metrics callbacks are latest-only observations on a separate worker. They
+   may skip intermediate display frames; reliable passage results use `event_callback`.
+   Old queued frame observations cannot overwrite a newer classified decision.
+
+`stage_pipeline: true` is the live default. Explicit `false` retains fused detector
+and passage processing for comparisons. FP32, ROI and crossing/crop semantics are
+unchanged. Classifier warmup runs its full preprocessing/prediction path in its own
+worker; detector warmup uses the source geometry in its owning worker. Shutdown
+drains admitted outcomes and joins workers; failures stop the session. Native calls
+that do not return cannot be preempted by Python threads; join timeout is a fault,
+not successful completion. Already-sent firmware delays cannot be recalled.
+
+Metrics expose `layer1_ms`, `layer2_ms`, `layer3_ms`, detection queue wait, frame age
+and skipped observer frames while retaining legacy metric keys. Lower Layer-1
+occupancy is not a guarantee of faster YOLO, complete camera-rate tracking, or an
+actuator deadline. See `docs/THREE_STAGE_PIPELINE.md` for the measured scope.
+
 ## Package map
 
 | Path | Responsibility |
@@ -41,11 +84,17 @@ frame.
 | `live.py` | Bounded capture queue, event-driven live classification, metrics, JSONL sink |
 | `dataset.py` | Manifest loading, source-grouped split, chirality-safe transforms |
 | `models.py` | TinyCNN, ResNet, MobileNet, ViT, Swin, ConvNeXt V2, and DINOv3 ConvNeXt factory |
-| `training.py` | Selectable CE/weighted-CE/recall-hybrid training, AMP/device controls, per-class metrics/checkpoints |
+| `training.py` | Selectable loss/augmentation, TensorBoard logging, AMP/device controls, per-class metrics/checkpoints |
 | `inference.py` | Shared preprocessing plus optional class-specific probability thresholding |
+| `analysis.py` | Architecture-neutral SmoothGrad and occlusion sensitivity overlays with JSON metadata |
+| `comparison.py` | Lightweight historical metrics discovery, split-aware ranking, and CSV export |
 | `diagnostics.py` | Clean-frame ROI/trigger/mask/candidate calibration preview |
 | `cli.py` | Public offline, training, preview, and live commands |
-| `gui_commands.py` / `gui.py` | GUI-to-CLI construction and Tkinter process controls |
+| `gui_commands.py` | Typed UI-to-CLI command construction; no arbitrary shell execution |
+| `web_app.py` / `web_service.py` | Separate loopback controller/private-interface viewer apps, bounded subprocess/job state, and host path/config endpoints |
+| `web/templates` / `web/static` | Device-responsive interface with explicit tick-mark controls |
+| `ui_presets.py` | UI-neutral custom-YOLO and tight-crop configuration presets |
+| `gui.py` / `gui_processes.py` | Legacy Tkinter migration fallback and shared independent process slots |
 
 ## Detection contract
 
