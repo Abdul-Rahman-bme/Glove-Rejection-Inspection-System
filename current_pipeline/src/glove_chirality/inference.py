@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,8 @@ def decision_index(
 ) -> int:
     if len(classes) != len(probabilities) or not classes:
         raise ValueError("classes and probabilities must be non-empty and have equal length")
+    if any(not math.isfinite(value) or not 0.0 <= value <= 1.0 for value in probabilities):
+        raise ValueError("Classifier probabilities must be finite and in [0.0, 1.0]")
     if not 0.0 <= decision_threshold <= 1.0:
         raise ValueError("decision_threshold must be in [0.0, 1.0]")
     if decision_class == "argmax":
@@ -52,7 +55,7 @@ class TorchClassifier:
             else ("cpu" if device == "auto" else device)
         )
         self.use_amp = amp and self.device.type == "cuda"
-        saved = torch.load(checkpoint, map_location=self.device, weights_only=False)
+        saved = torch.load(checkpoint, map_location=self.device, weights_only=True)
         expected_backend = model_backend(saved["model_name"])
         if saved.get("model_backend", expected_backend) != expected_backend:
             raise RuntimeError(
@@ -73,6 +76,8 @@ class TorchClassifier:
         )
         self.model.load_state_dict(saved["state_dict"])
         self.model.eval()
+        self.model_name = saved["model_name"]
+        self.checkpoint_path = str(checkpoint)
         self.image_size = int(saved["image_size"])
         self.transform = transforms.Compose(
             [
@@ -115,15 +120,9 @@ class TorchClassifier:
         return self._predict_pil(Image.fromarray(image_rgb))
 
     def warmup(self) -> None:
-        tensor = self.torch.zeros(
-            (1, 3, self.image_size, self.image_size),
-            device=self.device,
-        )
-        with self.torch.no_grad(), self.torch.autocast(
-            device_type=self.device.type,
-            enabled=self.use_amp,
-        ):
-            self.model(tensor)
+        # Warm the same resize/normalize/transfer/result path as a passage.
+        # The live runtime calls this inside the classifier's owning worker.
+        self.predict_array(np.full((256, 256, 3), 114, dtype=np.uint8))
 
 
 def infer_images(
@@ -133,6 +132,7 @@ def infer_images(
     device: str = "auto",
     decision_class: str = "argmax",
     decision_threshold: float = 0.5,
+    progress_callback=None,
 ):
     source = Path(input_path)
     images = (
@@ -147,7 +147,7 @@ def infer_images(
         decision_threshold=decision_threshold,
     )
     rows = []
-    for image in images:
+    for index, image in enumerate(images, 1):
         label, confidence = classifier.predict(image)
         rows.append(
             {
@@ -156,6 +156,11 @@ def infer_images(
                 "confidence": f"{confidence:.6f}",
             }
         )
+        if progress_callback and (index == 1 or index % 25 == 0 or index == len(images)):
+            progress_callback({"stage": "Classifying crops", "progress": {
+                "images_completed": index, "images_total": len(images),
+                "prediction": label, "confidence": confidence,
+            }})
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with output_csv.open("w", newline="", encoding="utf-8") as stream:

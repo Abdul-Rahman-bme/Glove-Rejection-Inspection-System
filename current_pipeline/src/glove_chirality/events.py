@@ -12,6 +12,18 @@ from glove_chirality.types import Detection
 
 
 @dataclass
+class _GloveTrack:
+    track_id: int
+    detection: Detection
+    center: tuple[float, float, float]
+    first_seen_s: float
+    seen: int = 1
+    missing: int = 0
+    missing_since_s: float | None = None
+    emitted: bool = False
+
+
+@dataclass
 class _Candidate:
     frame: np.ndarray
     detection: Detection
@@ -37,6 +49,11 @@ class PassageOutcome:
     crop: np.ndarray | None = None
     full_frame: np.ndarray | None = None
     passage_started_s: float | None = None
+    trigger_crossing_s: float | None = None
+    trigger_crossing_position_px: tuple[float, float] | None = None
+    trigger_crossing_position_norm: tuple[float, float] | None = None
+    center_px: tuple[float, float] | None = None
+    center_norm: tuple[float, float] | None = None
 
     @property
     def accepted(self) -> bool:
@@ -49,6 +66,8 @@ class FrameResult:
     detections: tuple[Detection, ...]
     detector_latency_ms: float
     event_latency_ms: float
+    detector_diagnostics: object | None = None
+    processed_at_monotonic: float | None = None
 
 
 def _sharpness(frame: np.ndarray, box: Detection) -> float:
@@ -165,7 +184,7 @@ def _crop_bounds(
     )
 
 
-def _letterbox(image: np.ndarray, size: int) -> np.ndarray:
+def _letterbox(image: np.ndarray, size: int, fill_value: int = 114) -> np.ndarray:
     """Resize without aspect distortion and center on a fixed square canvas."""
     height, width = image.shape[:2]
     if height == 0 or width == 0:
@@ -175,9 +194,8 @@ def _letterbox(image: np.ndarray, size: int) -> np.ndarray:
     resized_height = max(1, round(height * scale))
     interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
     resized = cv2.resize(image, (resized_width, resized_height), interpolation=interpolation)
-    fill = np.median(image.reshape(-1, image.shape[2]), axis=0).astype(image.dtype)
     canvas = np.empty((size, size, image.shape[2]), dtype=image.dtype)
-    canvas[:] = fill
+    canvas[:] = fill_value
     x1 = (size - resized_width) // 2
     y1 = (size - resized_height) // 2
     canvas[y1:y1 + resized_height, x1:x1 + resized_width] = resized
@@ -188,11 +206,14 @@ def create_event_crop(
     frame: np.ndarray,
     detection: Detection,
     config: ExtractionConfig,
+    others: list[Detection] | None = None,
 ) -> np.ndarray:
     """Create the canonical offline/live crop for one selected passage frame."""
     event = config.event
     x1, y1, x2, y2 = _crop_bounds(frame, detection, event.crop_padding, event.make_square)
     crop = frame[y1:y2, x1:x2].copy()
+    if others:
+        crop = suppress_other_gloves(crop, (x1, y1), detection, others, event.letterbox_fill)
     if event.crop_mode != "bbox":
         if detection.polygon is None:
             raise RuntimeError(f"crop_mode={event.crop_mode} requires a segmentation polygon")
@@ -206,7 +227,63 @@ def create_event_crop(
             background = crop[outside]
             source = background if background.size else crop.reshape(-1, crop.shape[2])
             crop[outside] = np.median(source, axis=0).astype(crop.dtype)
-    return _letterbox(crop, event.output_size)
+    return _letterbox(crop, event.output_size, event.letterbox_fill)
+
+
+def suppress_other_gloves(
+    crop: np.ndarray,
+    origin: tuple[int, int],
+    target: Detection,
+    others: list[Detection],
+    fill: int,
+) -> np.ndarray:
+    """Paint neighboring gloves out of a crop. Keep the selected glove."""
+    if crop.size == 0 or not others:
+        return crop
+    foreign = np.zeros(crop.shape[:2], dtype=np.uint8)
+    ox, oy = origin
+    for other in others:
+        if other is target:
+            continue
+        _paint(foreign, other, ox, oy)
+    if target.polygon:
+        keep = np.zeros_like(foreign)
+        _paint(keep, target, ox, oy)
+        foreign = cv2.dilate(foreign, np.ones((5, 5), np.uint8), iterations=1)
+        foreign[keep > 0] = 0
+    else:
+        foreign = cv2.dilate(foreign, np.ones((5, 5), np.uint8), iterations=1)
+    crop[foreign > 0] = fill
+    return crop
+
+
+def keep_selected_mask(
+    crop: np.ndarray,
+    origin: tuple[int, int],
+    target: Detection,
+    fill: int,
+) -> np.ndarray:
+    """Keep only the selected instance. Color is not used."""
+    if crop.size == 0 or not target.polygon:
+        return crop
+    keep = np.zeros(crop.shape[:2], dtype=np.uint8)
+    _paint(keep, target, origin[0], origin[1])
+    crop[...] = cv2.copyTo(crop, keep, np.full_like(crop, fill))
+    return crop
+
+
+def _paint(mask: np.ndarray, detection: Detection, ox: int, oy: int) -> None:
+    if detection.polygon:
+        points = np.rint(np.asarray(detection.polygon) - (ox, oy)).astype(np.int32)
+        if len(points) >= 3:
+            cv2.fillPoly(mask, [points], 255)
+        return
+    x1 = max(0, detection.x1 - ox)
+    y1 = max(0, detection.y1 - oy)
+    x2 = min(mask.shape[1], detection.x2 - ox)
+    y2 = min(mask.shape[0], detection.y2 - oy)
+    if x2 > x1 and y2 > y1:
+        mask[y1:y2, x1:x2] = 255
 
 
 def _canonical_detection_key(detection: Detection) -> tuple[float, ...]:
@@ -221,6 +298,62 @@ def _canonical_detection_key(detection: Detection) -> tuple[float, ...]:
     )
 
 
+def directional_crossing_alpha(
+    previous: float,
+    current: float,
+    line: float,
+    increasing: bool,
+) -> float | None:
+    """Interpolation alpha for one directional line crossing, or None if it did not happen."""
+    if increasing:
+        crossed = previous < line <= current
+    else:
+        crossed = previous > line >= current
+    if not crossed or current == previous:
+        return None
+    alpha = (line - previous) / (current - previous)
+    return float(min(1.0, max(0.0, alpha)))
+
+
+def trigger_line_axis(direction: str) -> str:
+    """Motion axis for a belt direction. The trigger line is perpendicular to it."""
+    if direction in {"left_to_right", "right_to_left"}:
+        return "x"
+    if direction in {"top_to_bottom", "bottom_to_top"}:
+        return "y"
+    raise ValueError(
+        "belt_direction must be left_to_right, right_to_left, "
+        "top_to_bottom, or bottom_to_top"
+    )
+
+
+def trigger_line_position(
+    config: ExtractionConfig,
+    width: int,
+    height: int,
+) -> tuple[str, float]:
+    """Return the trigger-line axis and its pixel position inside the trigger zone."""
+    axis = trigger_line_axis(config.event.belt_direction)
+    tx1, ty1, tx2, ty2 = config.detector.trigger_zone
+    fraction = config.event.trigger_line_fraction
+    if axis == "x":
+        position = (tx1 + fraction * (tx2 - tx1)) * width
+    else:
+        position = (ty1 + fraction * (ty2 - ty1)) * height
+    return axis, float(position)
+
+
+def _direction_increasing(direction: str) -> bool:
+    if direction in {"left_to_right", "top_to_bottom"}:
+        return True
+    if direction in {"right_to_left", "bottom_to_top"}:
+        return False
+    raise ValueError(
+        "belt_direction must be left_to_right, right_to_left, "
+        "top_to_bottom, or bottom_to_top"
+    )
+
+
 def _candidate_key(candidate: _Candidate) -> tuple[float, ...]:
     return (
         candidate.quality,
@@ -232,7 +365,7 @@ def _candidate_key(candidate: _Candidate) -> tuple[float, ...]:
 
 
 class PassageProcessor:
-    """Shared detector, gate, tracker, best-frame selector, and crop path."""
+    """Shared detector, per-glove tracker, crossing crop, and canonical crop path."""
 
     def __init__(
         self,
@@ -259,10 +392,71 @@ class PassageProcessor:
         self.pending_partial: tuple[int, float, Detection, int] | None = None
         self.ambiguity_latched = False
         self.sequence = 0
+        self._previous_center: tuple[float, float, float] | None = None
+        self._trigger_crossing_s: float | None = None
+        self._trigger_crossing_position_px: tuple[float, float] | None = None
+        self._trigger_crossing_position_norm: tuple[float, float] | None = None
+        self._frame_width = 0
+        self._frame_height = 0
+        self._tracks: list[_GloveTrack] = []
+        self._next_track_id = 1
+        self._recent_emits: list[tuple[float, float, float]] = []
+        self._passage_tracker = None
+        self._counter = None
+        self._byte_tracker = None
+        self._line_counter = None
 
     def _event_id(self) -> str:
         self.sequence += 1
         return f"{self.label}__{self.source_video.rsplit('.', 1)[0]}__e{self.sequence:06d}"
+
+    def _passage_v2(self):
+        if self._passage_tracker is None:
+            from glove_chirality.tracking import PassageTracker
+
+            self._passage_tracker = PassageTracker(
+                self.config,
+                self.source_video,
+                self.label,
+                self._event_id,
+            )
+        return self._passage_tracker
+
+    def _glove_counter(self):
+        if self._counter is None:
+            from glove_chirality.counter import GloveCounter
+
+            self._counter = GloveCounter(
+                self.config,
+                self.source_video,
+                self.label,
+                self._event_id,
+            )
+        return self._counter
+
+    def _motion_bytetrack(self):
+        if self._byte_tracker is None:
+            from glove_chirality.bytetrack import MotionByteTrack
+
+            self._byte_tracker = MotionByteTrack(
+                self.config,
+                self.source_video,
+                self.label,
+                self._event_id,
+            )
+        return self._byte_tracker
+
+    def _line_crossings(self):
+        if self._line_counter is None:
+            from glove_chirality.line_counter import LineCounter
+
+            self._line_counter = LineCounter(
+                self.config,
+                self.source_video,
+                self.label,
+                self._event_id,
+            )
+        return self._line_counter
 
     def _reset(self, timestamp_s: float, cooldown: bool = False) -> None:
         self.active = False
@@ -272,12 +466,65 @@ class PassageProcessor:
         self.missing_since_s = None
         self.best = None
         self.last_detection = None
+        self._previous_center = None
+        self._trigger_crossing_s = None
+        self._trigger_crossing_position_px = None
+        self._trigger_crossing_position_norm = None
         if cooldown:
             self.rearming = True
             self.cooldown = self.config.event.cooldown_frames
             self.cooldown_until_s = timestamp_s + self.config.event.cooldown_seconds
         else:
             self.rearming = False
+
+    def _apply_geometry(self, outcome: PassageOutcome) -> PassageOutcome:
+        outcome.trigger_crossing_s = self._trigger_crossing_s
+        position = self._trigger_crossing_position_px
+        normalized = self._trigger_crossing_position_norm
+        outcome.trigger_crossing_position_px = None if position is None else tuple(position)
+        outcome.trigger_crossing_position_norm = None if normalized is None else tuple(normalized)
+        detection = outcome.detection
+        if detection is None:
+            return outcome
+        cx, cy = detection.center
+        outcome.center_px = (float(cx), float(cy))
+        width, height = self._frame_width, self._frame_height
+        if width > 0 and height > 0:
+            outcome.center_norm = (float(cx) / width, float(cy) / height)
+        return outcome
+
+    def _note_trigger_crossing(
+        self,
+        previous: tuple[float, float, float],
+        current_x: float,
+        current_y: float,
+        timestamp_s: float,
+        width: int,
+        height: int,
+    ) -> None:
+        event = self.config.event
+        if not event.trigger_line_enabled or self._trigger_crossing_s is not None:
+            return
+        if width <= 0 or height <= 0:
+            return
+        axis, line = trigger_line_position(self.config, width, height)
+        increasing = _direction_increasing(event.belt_direction)
+        prev_x, prev_y, prev_t = previous
+        if axis == "x":
+            alpha = directional_crossing_alpha(prev_x, current_x, line, increasing)
+            if alpha is None:
+                return
+            cross_x = line
+            cross_y = prev_y + alpha * (current_y - prev_y)
+        else:
+            alpha = directional_crossing_alpha(prev_y, current_y, line, increasing)
+            if alpha is None:
+                return
+            cross_x = prev_x + alpha * (current_x - prev_x)
+            cross_y = line
+        self._trigger_crossing_s = prev_t + alpha * (timestamp_s - prev_t)
+        self._trigger_crossing_position_px = (float(cross_x), float(cross_y))
+        self._trigger_crossing_position_norm = (float(cross_x) / width, float(cross_y) / height)
 
     def _record(
         self,
@@ -287,7 +534,7 @@ class PassageProcessor:
         candidate_count: int,
         detection: Detection | None,
     ) -> PassageOutcome:
-        return PassageOutcome(
+        outcome = PassageOutcome(
             self._event_id(),
             self.source_video,
             self.label,
@@ -298,6 +545,7 @@ class PassageProcessor:
             candidate_count,
             detection,
         )
+        return self._apply_geometry(outcome)
 
     def _confirmed(self, timestamp_s: float) -> bool:
         if self.config.event.timing_mode == "time":
@@ -355,6 +603,7 @@ class PassageProcessor:
                 best.frame,
                 self.first_seen_s,
             )
+        outcome = self._apply_geometry(outcome)
         self._reset(timestamp_s, cooldown=True)
         return outcome
 
@@ -394,6 +643,179 @@ class PassageProcessor:
         distance = np.hypot(chosen.center[0] - last.center[0], chosen.center[1] - last.center[1])
         return chosen if distance <= maximum else None
 
+    def _track_gate(self, detection: Detection, width: int, height: int) -> float:
+        del detection
+        diagonal = max(1.0, float(np.hypot(width, height)))
+        return float(self.config.event.max_track_distance_ratio * diagonal)
+
+    def _match_instances(
+        self,
+        detections: list[Detection],
+        width: int,
+        height: int,
+    ) -> dict[int, int]:
+        diagonal = max(1.0, float(np.hypot(width, height)))
+        pairs: list[tuple[float, float, int, int]] = []
+        for track_index, track in enumerate(self._tracks):
+            gate = self._track_gate(track.detection, width, height)
+            for detection_index, detection in enumerate(detections):
+                distance = float(np.hypot(
+                    detection.center[0] - track.center[0],
+                    detection.center[1] - track.center[1],
+                ))
+                if distance > gate:
+                    continue
+                cost = distance / diagonal + self.config.event.association_iou_weight * (
+                    1.0 - _box_iou(track.detection, detection)
+                )
+                pairs.append((cost, distance, track_index, detection_index))
+        pairs.sort()
+        used_tracks: set[int] = set()
+        used_detections: set[int] = set()
+        matches: dict[int, int] = {}
+        for cost, _distance, track_index, detection_index in pairs:
+            del cost
+            if track_index in used_tracks or detection_index in used_detections:
+                continue
+            used_tracks.add(track_index)
+            used_detections.add(detection_index)
+            matches[track_index] = detection_index
+        return matches
+
+    def _overlapping(self, detections: list[Detection]) -> set[int]:
+        if not self.config.event.reject_multiple_detections:
+            return set()
+        blocked: set[int] = set()
+        for index, first in enumerate(detections):
+            for other in range(index + 1, len(detections)):
+                if _box_iou(first, detections[other]) >= 0.45:
+                    blocked.add(index)
+                    blocked.add(other)
+        return blocked
+
+    def _recently_emitted(self, detection: Detection, timestamp_s: float, width: int, height: int) -> bool:
+        cutoff = timestamp_s - self.config.event.cooldown_seconds
+        self._recent_emits = [item for item in self._recent_emits if item[2] >= cutoff]
+        gate = self._track_gate(detection, width, height)
+        return any(
+            float(np.hypot(detection.center[0] - x, detection.center[1] - y)) <= gate
+            for x, y, _seen in self._recent_emits
+        )
+
+    def _emit_crossing(
+        self,
+        track: _GloveTrack,
+        frame: np.ndarray,
+        detection: Detection,
+        frame_index: int,
+        timestamp_s: float,
+        width: int,
+        height: int,
+    ) -> PassageOutcome | None:
+        if track.emitted or width <= 0 or height <= 0:
+            return None
+        axis, line = trigger_line_position(self.config, width, height)
+        increasing = _direction_increasing(self.config.event.belt_direction)
+        prev_x, prev_y, prev_t = track.center
+        current_x, current_y = detection.center
+        if axis == "y":
+            alpha = directional_crossing_alpha(prev_y, float(current_y), line, increasing)
+            cross_x = prev_x + (alpha or 0.0) * (float(current_x) - prev_x)
+            cross_y = line
+        else:
+            alpha = directional_crossing_alpha(prev_x, float(current_x), line, increasing)
+            cross_x = line
+            cross_y = prev_y + (alpha or 0.0) * (float(current_y) - prev_y)
+        if alpha is None:
+            return None
+        track.emitted = True
+        self._recent_emits.append((float(current_x), float(current_y), timestamp_s))
+        return PassageOutcome(
+            self._event_id(),
+            self.source_video,
+            self.label,
+            "accepted",
+            "",
+            frame_index,
+            timestamp_s,
+            1,
+            detection,
+            0.0,
+            create_event_crop(frame, detection, self.config),
+            None,
+            track.first_seen_s,
+            prev_t + alpha * (timestamp_s - prev_t),
+            (float(cross_x), float(cross_y)),
+            (float(cross_x) / width, float(cross_y) / height),
+            (float(current_x), float(current_y)),
+            (float(current_x) / width, float(current_y) / height),
+        )
+
+    def _process_instances(
+        self,
+        frame: np.ndarray,
+        detections: list[Detection],
+        frame_index: int,
+        timestamp_s: float,
+        width: int,
+        height: int,
+    ) -> list[PassageOutcome]:
+        eligible = [
+            detection
+            for detection in detections
+            if inside_trigger(detection, self.config.detector, width, height)
+        ]
+        blocked = self._overlapping(eligible)
+        outcomes: list[PassageOutcome] = []
+        if blocked and not self.ambiguity_latched:
+            outcomes.append(self._record(
+                "multiple_candidates", frame_index, timestamp_s, len(blocked), None
+            ))
+        self.ambiguity_latched = bool(blocked)
+        usable = [detection for index, detection in enumerate(eligible) if index not in blocked]
+        matches = self._match_instances(usable, width, height)
+        for track_index, detection_index in matches.items():
+            track = self._tracks[track_index]
+            detection = usable[detection_index]
+            outcome = self._emit_crossing(
+                track, frame, detection, frame_index, timestamp_s, width, height
+            )
+            if outcome is not None:
+                outcomes.append(outcome)
+            track.detection = detection
+            track.center = (float(detection.center[0]), float(detection.center[1]), timestamp_s)
+            track.seen += 1
+            track.missing = 0
+            track.missing_since_s = None
+        matched = set(matches.values())
+        born: list[_GloveTrack] = []
+        for index, detection in enumerate(usable):
+            if index in matched or self._recently_emitted(detection, timestamp_s, width, height):
+                continue
+            born.append(_GloveTrack(
+                self._next_track_id,
+                detection,
+                (float(detection.center[0]), float(detection.center[1]), timestamp_s),
+                timestamp_s,
+            ))
+            self._next_track_id += 1
+        survivors: list[_GloveTrack] = []
+        for track_index, track in enumerate(self._tracks):
+            if track_index in matches:
+                survivors.append(track)
+                continue
+            track.missing += 1
+            if track.missing_since_s is None:
+                track.missing_since_s = timestamp_s
+            if self.config.event.timing_mode == "time":
+                lost = timestamp_s - track.missing_since_s >= self.config.event.exit_missing_seconds
+            else:
+                lost = track.missing >= self.config.event.exit_missing_frames
+            if not lost:
+                survivors.append(track)
+        self._tracks = survivors + born
+        return outcomes
+
     def _handle_missing(self, frame_index: int, timestamp_s: float) -> list[PassageOutcome]:
         outcomes: list[PassageOutcome] = []
         if self.active or self.seen:
@@ -416,17 +838,67 @@ class PassageProcessor:
         frame_index: int,
         timestamp_s: float,
         run_detection: bool = True,
+        detections: list | None = None,
+        detector_latency_ms: float | None = None,
+        tracking_only: list | None = None,
     ) -> FrameResult:
         if self.last_timestamp_s is not None and timestamp_s < self.last_timestamp_s:
             raise ValueError("passage timestamps must be nondecreasing")
         self.last_timestamp_s = timestamp_s
-        if not run_detection:
-            return FrameResult((), (), 0.0, 0.0)
-        detect_start = time.perf_counter()
-        detections = self.detector.detect(frame)
-        detector_latency = (time.perf_counter() - detect_start) * 1000.0
+        if detections is None:
+            if not run_detection:
+                return FrameResult((), (), 0.0, 0.0)
+            detect_start = time.perf_counter()
+            detections = self.detector.detect(frame)
+            detector_latency = (time.perf_counter() - detect_start) * 1000.0
+            if tracking_only is None:
+                reader = getattr(self.detector, "tracking_partials", None)
+                tracking_only = [] if reader is None else list(reader())
+        else:
+            detector_latency = 0.0 if detector_latency_ms is None else float(detector_latency_ms)
+            tracking_only = tracking_only or []
         event_start = time.perf_counter()
         height, width = frame.shape[:2]
+        self._frame_width = int(width)
+        self._frame_height = int(height)
+        if (
+            self.config.event.tracker_mode == "line"
+            and self.config.event.trigger_line_enabled
+        ):
+            outcomes = self._line_crossings().update(frame, detections, frame_index, timestamp_s)
+            event_latency = (time.perf_counter() - event_start) * 1000.0
+            return FrameResult(tuple(outcomes), tuple(detections), detector_latency, event_latency)
+        if (
+            self.config.event.tracker_mode == "bytetrack"
+            and self.config.event.trigger_line_enabled
+        ):
+            outcomes = self._motion_bytetrack().update(
+                frame, detections, frame_index, timestamp_s, tracking_only=tracking_only
+            )
+            event_latency = (time.perf_counter() - event_start) * 1000.0
+            return FrameResult(tuple(outcomes), tuple(detections), detector_latency, event_latency)
+        if (
+            self.config.event.tracker_mode == "count"
+            and self.config.event.trigger_line_enabled
+        ):
+            outcomes = self._glove_counter().update(frame, detections, frame_index, timestamp_s)
+            event_latency = (time.perf_counter() - event_start) * 1000.0
+            return FrameResult(tuple(outcomes), tuple(detections), detector_latency, event_latency)
+        if (
+            self.config.event.tracker_mode == "passage_v2"
+            and self.config.event.trigger_line_enabled
+        ):
+            outcomes = self._passage_v2().update(
+                frame, detections, frame_index, timestamp_s, tracking_only=tracking_only
+            )
+            event_latency = (time.perf_counter() - event_start) * 1000.0
+            return FrameResult(tuple(outcomes), tuple(detections), detector_latency, event_latency)
+        if self.config.event.trigger_line_enabled:
+            outcomes = self._process_instances(
+                frame, detections, frame_index, timestamp_s, width, height
+            )
+            event_latency = (time.perf_counter() - event_start) * 1000.0
+            return FrameResult(tuple(outcomes), tuple(detections), detector_latency, event_latency)
         outcomes: list[PassageOutcome] = []
 
         eligible = [
@@ -511,6 +983,17 @@ class PassageProcessor:
                     self.missing = 0
                     self.missing_since_s = None
                     score, sharpness = _quality(frame, chosen, self.config, previous)
+                    cx, cy = chosen.center
+                    if self._previous_center is not None:
+                        self._note_trigger_crossing(
+                            self._previous_center,
+                            float(cx),
+                            float(cy),
+                            float(timestamp_s),
+                            width,
+                            height,
+                        )
+                    self._previous_center = (float(cx), float(cy), float(timestamp_s))
                     self.last_detection = chosen
                     if self._confirmed(timestamp_s):
                         self.active = True
@@ -533,6 +1016,17 @@ class PassageProcessor:
         if self.last_timestamp_s is not None and timestamp_s < self.last_timestamp_s:
             raise ValueError("passage timestamps must be nondecreasing")
         self.last_timestamp_s = timestamp_s
+        if self.config.event.trigger_line_enabled:
+            if self.config.event.tracker_mode == "line" and self._line_counter is not None:
+                return tuple(self._line_counter.close())
+            if self.config.event.tracker_mode == "bytetrack" and self._byte_tracker is not None:
+                return tuple(self._byte_tracker.close())
+            if self.config.event.tracker_mode == "count" and self._counter is not None:
+                return tuple(self._counter.close())
+            if self._passage_tracker is not None:
+                return tuple(self._passage_tracker.close())
+            self._tracks.clear()
+            return ()
         outcomes: list[PassageOutcome] = []
         if self.active:
             outcome = self._finalize("end_of_stream", timestamp_s)

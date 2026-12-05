@@ -4,42 +4,33 @@ import argparse
 import queue
 import subprocess
 import threading
+import webbrowser
 from pathlib import Path
 
 import yaml
 
 from glove_chirality import gui_commands
+from glove_chirality.comparison import (
+    COMPARISON_METRICS,
+    discover_model_runs,
+    sort_model_runs,
+    write_comparison_csv,
+)
 from glove_chirality.config import ExtractionConfig
+from glove_chirality.gui_processes import ProcessSlots
 from glove_chirality.models import CLASSIFIER_CHOICES
-
-CUSTOM_YOLO_SUFFIXES = {".pt", ".pth", ".onnx", ".engine", ".torchscript"}
-
-
-def tight_detection_crop_preset() -> dict[str, object]:
-    """Use the selected detector box without padding or square expansion."""
-    return {
-        "crop_padding": 0.0,
-        "make_square": False,
-        "crop_mode": "bbox",
-    }
+from glove_chirality.ui_presets import (
+    custom_yolo_segmentation_preset,
+    tight_detection_crop_preset,
+)
 
 
-def custom_yolo_segmentation_preset(model_path: str | Path) -> dict[str, object]:
-    """Return safe Layer-1 defaults for a selected custom glove segmenter."""
-    path = Path(model_path).expanduser()
-    if not path.is_file():
-        raise ValueError(f"Custom YOLO model not found: {path}")
-    if path.suffix.lower() not in CUSTOM_YOLO_SUFFIXES:
-        supported = ", ".join(sorted(CUSTOM_YOLO_SUFFIXES))
-        raise ValueError(f"Unsupported YOLO model format {path.suffix!r}; use {supported}")
-    return {
-        "backend": "yolo",
-        "yolo_model": str(path.resolve()),
-        "yolo_class_id": 0,
-        "yolo_use_masks": True,
-        "yolo_require_masks": True,
-        "yolo_crop_to_roi": True,
-    }
+def mousewheel_units(delta: int) -> int:
+    """Translate a Tk/Windows mouse-wheel delta into canvas scroll units."""
+    if delta == 0:
+        return 0
+    magnitude = max(1, abs(delta) // 120)
+    return -magnitude if delta > 0 else magnitude
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -53,36 +44,115 @@ def main(argv: list[str] | None = None) -> None:
     class App:
         def __init__(self, root: tk.Tk):
             self.root = root
-            self.process: subprocess.Popen[str] | None = None
-            self.messages: queue.Queue[tuple[str, object]] = queue.Queue()
-            self.root.title("Glove Chirality Pipeline")
-            self.root.geometry("1180x900")
-            self.root.minsize(980, 760)
+            self.processes = ProcessSlots()
+            self.messages: queue.Queue[tuple[str, str, object]] = queue.Queue()
+            self.root.title("GRIP · Glove Chirality Workstation")
+            self.root.geometry("1280x920")
+            self.root.minsize(1040, 760)
+            self.root.configure(background="#f4f7fb")
             self._style(ttk)
 
             default_config = Path("configs/default.yaml")
             self.config_path = tk.StringVar(
                 value=str(default_config.resolve()) if default_config.exists() else ""
             )
+            header = ttk.Frame(root, style="Header.TFrame", padding=(20, 14))
+            header.pack(fill="x")
+            ttk.Label(header, text="GRIP", style="Brand.TLabel").pack(side="left")
+            heading = ttk.Frame(header, style="Header.TFrame")
+            heading.pack(side="left", padx=(14, 0))
+            ttk.Label(
+                heading,
+                text="Glove chirality workstation",
+                style="HeaderTitle.TLabel",
+            ).pack(anchor="w")
+            ttk.Label(
+                heading,
+                text="Layer 1 segmentation  →  passage extraction  →  Layer 2 classification",
+                style="HeaderSub.TLabel",
+            ).pack(anchor="w")
             self.notebook = ttk.Notebook(root)
             self.notebook.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+            self._scroll_canvases = {}
             self._extraction_tab(tk, ttk, filedialog, messagebox)
             self._settings_tab(tk, ttk, filedialog, messagebox)
             self._training_tab(tk, ttk, filedialog, messagebox)
             self._inference_tab(tk, ttk, filedialog, messagebox)
+            self._analysis_tab(tk, ttk, filedialog, messagebox)
+            for canvas in self._scroll_canvases.values():
+                self._bind_scroll_wheel(canvas)
+            self._comparison_tab(tk, ttk, filedialog, messagebox)
             self._log_panel(tk, ttk, scrolledtext)
+            self.root.protocol("WM_DELETE_WINDOW", self._close)
             self.root.after(100, self._drain_messages)
 
         @staticmethod
         def _style(ttk_module) -> None:
             style = ttk_module.Style()
-            for theme in ("vista", "clam"):
-                if theme in style.theme_names():
-                    style.theme_use(theme)
-                    break
-            style.configure("Title.TLabel", font=("Segoe UI", 14, "bold"))
-            style.configure("Section.TLabelframe.Label", font=("Segoe UI", 10, "bold"))
-            style.configure("Run.TButton", font=("Segoe UI", 10, "bold"))
+            if "clam" in style.theme_names():
+                style.theme_use("clam")
+            background = "#f4f7fb"
+            surface = "#ffffff"
+            ink = "#172033"
+            muted = "#667085"
+            primary = "#2563eb"
+            style.configure(".", font=("Segoe UI", 9), background=background, foreground=ink)
+            style.configure("TFrame", background=background)
+            style.configure("Header.TFrame", background="#172033")
+            style.configure(
+                "Brand.TLabel",
+                background="#2563eb",
+                foreground="#ffffff",
+                font=("Segoe UI", 15, "bold"),
+                padding=(12, 7),
+            )
+            style.configure(
+                "HeaderTitle.TLabel",
+                background="#172033",
+                foreground="#ffffff",
+                font=("Segoe UI", 15, "bold"),
+            )
+            style.configure(
+                "HeaderSub.TLabel",
+                background="#172033",
+                foreground="#cbd5e1",
+                font=("Segoe UI", 9),
+            )
+            style.configure("Title.TLabel", font=("Segoe UI", 15, "bold"), foreground=ink)
+            style.configure(
+                "Section.TLabelframe",
+                background=background,
+                bordercolor="#d8e0ec",
+                relief="solid",
+            )
+            style.configure(
+                "Section.TLabelframe.Label",
+                background=background,
+                foreground=ink,
+                font=("Segoe UI", 10, "bold"),
+            )
+            style.configure("Run.TButton", font=("Segoe UI", 9, "bold"), foreground="#ffffff")
+            style.map(
+                "Run.TButton",
+                background=[("active", "#1d4ed8"), ("!disabled", primary)],
+                foreground=[("!disabled", "#ffffff")],
+            )
+            style.configure("TNotebook", background=background, borderwidth=0)
+            style.configure(
+                "TNotebook.Tab",
+                padding=(14, 8),
+                font=("Segoe UI", 9, "bold"),
+                background="#e8edf5",
+                foreground=muted,
+            )
+            style.map(
+                "TNotebook.Tab",
+                background=[("selected", surface), ("active", "#dce6f7")],
+                foreground=[("selected", primary)],
+            )
+            style.configure("TEntry", fieldbackground=surface, padding=4)
+            style.configure("TCombobox", fieldbackground=surface, padding=4)
+            style.configure("TButton", padding=(10, 6))
 
         @staticmethod
         def _entry(parent, ttk_module, row, label, variable, width=72, secret=False):
@@ -91,6 +161,55 @@ def main(argv: list[str] | None = None) -> None:
             entry.grid(row=row, column=1, sticky="ew", padx=8, pady=5)
             parent.columnconfigure(1, weight=1)
             return entry
+
+        def _scrollable_tab(self, tk_module, ttk_module, title, padding=10):
+            container = ttk_module.Frame(self.notebook)
+            self.notebook.add(container, text=title)
+            canvas = tk_module.Canvas(
+                container,
+                background="#f4f7fb",
+                borderwidth=0,
+                highlightthickness=0,
+            )
+            scrollbar = ttk_module.Scrollbar(
+                container,
+                orient="vertical",
+                command=canvas.yview,
+            )
+            canvas.configure(yscrollcommand=scrollbar.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+
+            content = ttk_module.Frame(canvas, padding=padding)
+            window = canvas.create_window((0, 0), window=content, anchor="nw")
+            content.bind(
+                "<Configure>",
+                lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+            )
+            canvas.bind(
+                "<Configure>",
+                lambda event: canvas.itemconfigure(window, width=event.width),
+            )
+            self._scroll_canvases[str(container)] = canvas
+            return content
+
+        def _scroll_active_tab(self, event):
+            canvas = self._scroll_canvases.get(self.notebook.select())
+            if canvas is None:
+                return None
+            bounds = canvas.bbox("all")
+            if bounds is None or bounds[3] <= canvas.winfo_height():
+                return None
+            units = mousewheel_units(event.delta)
+            if units == 0:
+                return None
+            canvas.yview_scroll(units, "units")
+            return "break"
+
+        def _bind_scroll_wheel(self, widget):
+            widget.bind("<MouseWheel>", self._scroll_active_tab, add="+")
+            for child in widget.winfo_children():
+                self._bind_scroll_wheel(child)
 
         def _path_row(
             self,
@@ -155,8 +274,7 @@ def main(argv: list[str] | None = None) -> None:
             self._path_row(parent, ttk_module, filedialog_module, row, "Extraction config", self.config_path, "yaml")
 
         def _extraction_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
-            tab = ttk_module.Frame(self.notebook, padding=10)
-            self.notebook.add(tab, text="Extract")
+            tab = self._scrollable_tab(tk_module, ttk_module, "1 · Extract")
             ttk_module.Label(tab, text="Video → representative glove crops", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
 
             dataset = ttk_module.LabelFrame(tab, text="Labeled dataset from known streams", style="Section.TLabelframe", padding=8)
@@ -190,8 +308,7 @@ def main(argv: list[str] | None = None) -> None:
             ttk_module.Button(preview, text="Render preview", command=lambda: self._guard(messagebox_module, lambda: gui_commands.preview(self.preview_video.get(), self.preview_output.get(), self.preview_seconds.get(), self.config_path.get(), self.preview_warmup.get()))).grid(row=4, column=1, sticky="e", padx=8, pady=8)
 
         def _settings_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
-            tab = ttk_module.Frame(self.notebook, padding=10)
-            self.notebook.add(tab, text="Extraction settings")
+            tab = self._scrollable_tab(tk_module, ttk_module, "2 · Layer 1")
             ttk_module.Label(tab, text="Layer 1 detector, event selection, and crop settings", style="Title.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
             self._path_row(tab, ttk_module, filedialog_module, 1, "Config file", self.config_path, "yaml")
 
@@ -235,7 +352,7 @@ def main(argv: list[str] | None = None) -> None:
             detector.grid(row=2, column=0, sticky="nsew", padx=(0, 5), pady=5)
             event = ttk_module.LabelFrame(tab, text="Passage and crop", style="Section.TLabelframe", padding=8)
             event.grid(row=2, column=1, sticky="nsew", padx=5, pady=5)
-            yolo = ttk_module.LabelFrame(tab, text="Layer 1 — custom YOLO segmentation", style="Section.TLabelframe", padding=8)
+            yolo = ttk_module.LabelFrame(tab, text="Layer 1 — YOLO11n-seg glove model", style="Section.TLabelframe", padding=8)
             yolo.grid(row=2, column=2, sticky="nsew", padx=(5, 0), pady=5)
             tab.columnconfigure((0, 1, 2), weight=1)
 
@@ -314,7 +431,7 @@ def main(argv: list[str] | None = None) -> None:
                 ttk_module,
                 filedialog_module,
                 0,
-                "Custom model",
+                "YOLO11n-seg checkpoint",
                 self.setting_vars["yolo_model"],
                 "detector-model",
                 on_selected=apply_custom_yolo,
@@ -341,7 +458,7 @@ def main(argv: list[str] | None = None) -> None:
             preset_row = len(yolo_labels) + 5
             ttk_module.Button(
                 yolo,
-                text="Apply as custom Layer 1 model",
+                text="Activate YOLO11n-seg as Layer 1",
                 command=apply_custom_yolo,
             ).grid(row=preset_row, column=0, columnspan=3, sticky="ew", padx=6, pady=(8, 4))
             ttk_module.Label(
@@ -370,26 +487,41 @@ def main(argv: list[str] | None = None) -> None:
                 self._load_settings(messagebox_module, quiet=True)
 
         def _training_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
-            tab = ttk_module.Frame(self.notebook, padding=10)
-            self.notebook.add(tab, text="Train")
+            tab = self._scrollable_tab(tk_module, ttk_module, "3 · Train")
             ttk_module.Label(tab, text="Train an interchangeable chirality classifier", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
             self.train_manifest, self.train_output = tk_module.StringVar(), tk_module.StringVar()
             self.train_model = tk_module.StringVar(value="resnet18")
             self.train_device = tk_module.StringVar(value="auto")
             self.train_epochs, self.train_batch, self.train_size = tk_module.IntVar(value=20), tk_module.IntVar(value=32), tk_module.IntVar(value=224)
             self.train_lr, self.train_val = tk_module.DoubleVar(value=0.001), tk_module.DoubleVar(value=0.2)
+            self.train_head_epochs = tk_module.IntVar(value=0)
+            self.train_backbone_lr = tk_module.StringVar(value="")
             self.train_seed, self.train_workers = tk_module.IntVar(value=42), tk_module.IntVar(value=0)
             self.train_amp = tk_module.BooleanVar(value=False)
             self.train_loss = tk_module.StringVar(value="weighted_cross_entropy")
             self.train_recall_target = tk_module.StringVar(value="right")
             self.train_recall_weight = tk_module.DoubleVar(value=1.0)
             self.train_selection_metric = tk_module.StringVar(value="macro_recall")
+            self.train_augmentation = tk_module.StringVar(value="standard")
+            self.train_tensorboard = tk_module.StringVar()
+            self.train_tensorboard_port = tk_module.IntVar(value=6006)
             self._path_row(tab, ttk_module, filedialog_module, 1, "Dataset manifest", self.train_manifest, "csv")
             self._path_row(tab, ttk_module, filedialog_module, 2, "Checkpoint output", self.train_output, "save-model")
+            self._path_row(
+                tab,
+                ttk_module,
+                filedialog_module,
+                3,
+                "TensorBoard log directory (optional)",
+                self.train_tensorboard,
+                "directory",
+            )
             fields = [
                 ("Model", self.train_model, CLASSIFIER_CHOICES),
                 ("Device", self.train_device, ("auto", "cpu", "cuda", "cuda:0", "cuda:1")),
-                ("Epochs", self.train_epochs, None), ("Batch size", self.train_batch, None),
+                ("Total epochs (both stages)", self.train_epochs, None), ("Batch size", self.train_batch, None),
+                ("Head-only epochs (0 = off)", self.train_head_epochs, None),
+                ("Backbone LR (blank = auto)", self.train_backbone_lr, None),
                 ("Image size", self.train_size, None), ("Learning rate", self.train_lr, None),
                 ("Validation fraction", self.train_val, None), ("Seed", self.train_seed, None),
                 ("DataLoader workers", self.train_workers, None),
@@ -397,19 +529,82 @@ def main(argv: list[str] | None = None) -> None:
                 ("Recall target", self.train_recall_target, ("left", "right")),
                 ("Recall penalty weight", self.train_recall_weight, None),
                 ("Best-checkpoint metric", self.train_selection_metric, ("accuracy", "macro_recall", "macro_f1", "recall_left", "recall_right")),
+                ("Augmentation", self.train_augmentation, ("none", "standard", "anti_spurious")),
+                ("TensorBoard port", self.train_tensorboard_port, None),
             ]
             for index, (label, variable, values) in enumerate(fields):
-                row, column = 3 + index // 2, (index % 2) * 2
+                row, column = 4 + index // 2, (index % 2) * 2
                 ttk_module.Label(tab, text=label).grid(row=row, column=column, sticky="w", padx=8, pady=6)
                 widget = ttk_module.Combobox(tab, textvariable=variable, values=values, width=22) if values else ttk_module.Entry(tab, textvariable=variable, width=24)
                 widget.grid(row=row, column=column + 1, sticky="w", padx=8, pady=6)
-            final_field_row = 3 + (len(fields) - 1) // 2
+            final_field_row = 4 + (len(fields) - 1) // 2
             ttk_module.Checkbutton(tab, text="CUDA mixed precision (AMP)", variable=self.train_amp).grid(row=final_field_row + 1, column=0, columnspan=2, sticky="w", padx=8, pady=8)
-            ttk_module.Button(tab, text="Start training", style="Run.TButton", command=lambda: self._guard(messagebox_module, lambda: gui_commands.train(self.train_manifest.get(), self.train_output.get(), self.train_model.get(), self.train_epochs.get(), self.train_batch.get(), self.train_size.get(), self.train_lr.get(), self.train_val.get(), self.train_seed.get(), self.train_device.get(), self.train_workers.get(), self.train_amp.get(), self.train_loss.get(), self.train_recall_target.get(), self.train_recall_weight.get(), self.train_selection_metric.get()))).grid(row=final_field_row + 2, column=2, columnspan=2, sticky="e", padx=8, pady=12)
+            ttk_module.Label(
+                tab,
+                text="Anti-spurious augmentation suppresses color/texture shortcuts with grayscale, blur, and small random erasures. It never mirrors chirality.",
+                wraplength=700,
+                foreground="#475467",
+            ).grid(row=final_field_row + 2, column=0, columnspan=4, sticky="w", padx=8, pady=5)
+            actions = ttk_module.Frame(tab)
+            actions.grid(row=final_field_row + 3, column=0, columnspan=4, sticky="e", pady=10)
+            self.tensorboard_start_button = ttk_module.Button(
+                actions,
+                text="Start TensorBoard",
+                command=lambda: self._guard(
+                    messagebox_module,
+                    lambda: gui_commands.tensorboard(
+                        self.train_tensorboard.get(), self.train_tensorboard_port.get()
+                    ),
+                    slot="tensorboard",
+                ),
+            )
+            self.tensorboard_start_button.pack(side="left", padx=5)
+            ttk_module.Button(
+                actions,
+                text="Open dashboard",
+                command=lambda: self._open_tensorboard(messagebox_module),
+            ).pack(side="left", padx=5)
+            self.tensorboard_stop_button = ttk_module.Button(
+                actions,
+                text="Stop TensorBoard",
+                command=lambda: self._stop("tensorboard"),
+                state="disabled",
+            )
+            self.tensorboard_stop_button.pack(side="left", padx=5)
+            ttk_module.Button(
+                actions,
+                text="Start training",
+                style="Run.TButton",
+                command=lambda: self._guard(
+                    messagebox_module,
+                    lambda: gui_commands.train(
+                        self.train_manifest.get(),
+                        self.train_output.get(),
+                        self.train_model.get(),
+                        self.train_epochs.get(),
+                        self.train_batch.get(),
+                        self.train_size.get(),
+                        self.train_lr.get(),
+                        self.train_val.get(),
+                        self.train_seed.get(),
+                        self.train_device.get(),
+                        self.train_workers.get(),
+                        self.train_amp.get(),
+                        self.train_loss.get(),
+                        self.train_recall_target.get(),
+                        self.train_recall_weight.get(),
+                        self.train_selection_metric.get(),
+                        self.train_augmentation.get(),
+                        self.train_tensorboard.get(),
+                        head_only_epochs=self.train_head_epochs.get(),
+                        backbone_learning_rate=(float(self.train_backbone_lr.get())
+                                                if self.train_backbone_lr.get().strip() else None),
+                    ),
+                ),
+            ).pack(side="left", padx=5)
 
         def _inference_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
-            tab = ttk_module.Frame(self.notebook, padding=10)
-            self.notebook.add(tab, text="Inference")
+            tab = self._scrollable_tab(tk_module, ttk_module, "4 · Infer")
             ttk_module.Label(tab, text="Layer 2 — classify each accepted glove crop", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
             self.infer_checkpoint, self.infer_device = tk_module.StringVar(), tk_module.StringVar(value="auto")
             self.infer_decision_class = tk_module.StringVar(value="argmax")
@@ -452,6 +647,316 @@ def main(argv: list[str] | None = None) -> None:
             self._path_row(images, ttk_module, filedialog_module, 1, "Prediction CSV", self.infer_images_output, "save-csv")
             ttk_module.Button(images, text="Classify images", command=lambda: self._guard(messagebox_module, lambda: gui_commands.infer_images(self.infer_images_input.get(), self.infer_checkpoint.get(), self.infer_images_output.get(), self.infer_device.get(), self.infer_decision_class.get(), self.infer_decision_threshold.get()))).grid(row=2, column=1, sticky="e", padx=8, pady=8)
 
+        def _analysis_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
+            tab = self._scrollable_tab(tk_module, ttk_module, "5 · Explain")
+            ttk_module.Label(
+                tab,
+                text="Inspect individual classifier decisions",
+                style="Title.TLabel",
+            ).pack(anchor="w", pady=(0, 4))
+            ttk_module.Label(
+                tab,
+                text=(
+                    "Generate a class-sensitivity overlay for a false classification or any "
+                    "accepted crop. Use several samples before changing the training policy."
+                ),
+                foreground="#475467",
+            ).pack(anchor="w", pady=(0, 12))
+
+            panel = ttk_module.LabelFrame(
+                tab,
+                text="Feature sensitivity map",
+                style="Section.TLabelframe",
+                padding=12,
+            )
+            panel.pack(fill="x")
+            self.explain_image = tk_module.StringVar()
+            self.explain_checkpoint = tk_module.StringVar()
+            self.explain_output = tk_module.StringVar()
+            self.explain_device = tk_module.StringVar(value="auto")
+            self.explain_method = tk_module.StringVar(value="smoothgrad")
+            self.explain_target = tk_module.StringVar(value="predicted")
+            self._path_row(
+                panel,
+                ttk_module,
+                filedialog_module,
+                0,
+                "Glove crop",
+                self.explain_image,
+                "image-or-directory",
+            )
+            self._path_row(
+                panel,
+                ttk_module,
+                filedialog_module,
+                1,
+                "Classifier checkpoint",
+                self.explain_checkpoint,
+                "model",
+            )
+            self._path_row(
+                panel,
+                ttk_module,
+                filedialog_module,
+                2,
+                "Overlay output",
+                self.explain_output,
+                "save-image",
+            )
+            ttk_module.Label(panel, text="Method").grid(
+                row=3, column=0, sticky="w", padx=8, pady=6
+            )
+            ttk_module.Combobox(
+                panel,
+                textvariable=self.explain_method,
+                values=("smoothgrad", "occlusion"),
+                state="readonly",
+                width=18,
+            ).grid(row=3, column=1, sticky="w", padx=8, pady=6)
+            ttk_module.Label(panel, text="Explain class").grid(
+                row=4, column=0, sticky="w", padx=8, pady=6
+            )
+            ttk_module.Combobox(
+                panel,
+                textvariable=self.explain_target,
+                values=("predicted", "left", "right"),
+                state="readonly",
+                width=18,
+            ).grid(row=4, column=1, sticky="w", padx=8, pady=6)
+            ttk_module.Label(panel, text="Device").grid(
+                row=5, column=0, sticky="w", padx=8, pady=6
+            )
+            ttk_module.Combobox(
+                panel,
+                textvariable=self.explain_device,
+                values=("auto", "cpu", "cuda", "cuda:0", "cuda:1"),
+                width=18,
+            ).grid(row=5, column=1, sticky="w", padx=8, pady=6)
+            ttk_module.Button(
+                panel,
+                text="Generate explanation",
+                style="Run.TButton",
+                command=lambda: self._guard(
+                    messagebox_module,
+                    lambda: gui_commands.explain(
+                        self.explain_image.get(),
+                        self.explain_checkpoint.get(),
+                        self.explain_output.get(),
+                        self.explain_device.get(),
+                        self.explain_method.get(),
+                        self.explain_target.get(),
+                    ),
+                ),
+            ).grid(row=6, column=1, sticky="e", padx=8, pady=10)
+            ttk_module.Label(
+                panel,
+                text=(
+                    "SmoothGrad is faster. Occlusion is slower but directly measures the class-score "
+                    "drop when image regions are hidden. Heatmaps are diagnostic sensitivity evidence, "
+                    "not proof of a causal feature."
+                ),
+                wraplength=850,
+                foreground="#7a4e20",
+            ).grid(row=7, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 8))
+
+        def _comparison_tab(self, tk_module, ttk_module, filedialog_module, messagebox_module):
+            tab = ttk_module.Frame(self.notebook, padding=14)
+            self.notebook.add(tab, text="6 · Compare")
+            ttk_module.Label(
+                tab,
+                text="Compare historical classifier runs",
+                style="Title.TLabel",
+            ).pack(anchor="w", pady=(0, 4))
+            ttk_module.Label(
+                tab,
+                text=(
+                    "Loads lightweight *.metrics.json and *.history.json artifacts recursively. "
+                    "Use the same locked source/session split before interpreting model differences."
+                ),
+                foreground="#475467",
+            ).pack(anchor="w", pady=(0, 10))
+
+            controls = ttk_module.LabelFrame(
+                tab,
+                text="Run archive",
+                style="Section.TLabelframe",
+                padding=10,
+            )
+            controls.pack(fill="x", pady=(0, 8))
+            default_root = Path("outputs") if Path("outputs").exists() else Path.cwd()
+            self.compare_root = tk_module.StringVar(value=str(default_root.resolve()))
+            self.compare_sort = tk_module.StringVar(value="recall_right")
+            self.comparison_runs = []
+            self._path_row(
+                controls,
+                ttk_module,
+                filedialog_module,
+                0,
+                "Metrics directory",
+                self.compare_root,
+                "directory",
+            )
+            ttk_module.Label(controls, text="Rank by").grid(
+                row=1, column=0, sticky="w", padx=8, pady=6
+            )
+            sort_box = ttk_module.Combobox(
+                controls,
+                textvariable=self.compare_sort,
+                values=COMPARISON_METRICS,
+                state="readonly",
+                width=18,
+            )
+            sort_box.grid(row=1, column=1, sticky="w", padx=8, pady=6)
+            sort_box.bind(
+                "<<ComboboxSelected>>",
+                lambda _event: self._render_comparison(),
+            )
+            ttk_module.Button(
+                controls,
+                text="Refresh runs",
+                style="Run.TButton",
+                command=lambda: self._refresh_comparison(messagebox_module),
+            ).grid(row=1, column=2, padx=5, pady=6)
+            ttk_module.Button(
+                controls,
+                text="Export CSV",
+                command=lambda: self._export_comparison(
+                    filedialog_module, messagebox_module
+                ),
+            ).grid(row=1, column=3, padx=5, pady=6)
+
+            columns = (
+                "model",
+                "augmentation",
+                "selection",
+                "split_id",
+                "accuracy",
+                "macro_recall",
+                "macro_f1",
+                "recall_left",
+                "recall_right",
+                "validation_samples",
+                "source",
+            )
+            table_frame = ttk_module.Frame(tab)
+            table_frame.pack(fill="both", expand=True)
+            self.compare_table = ttk_module.Treeview(
+                table_frame,
+                columns=columns,
+                show="headings",
+                selectmode="browse",
+            )
+            headings = {
+                "model": "Model",
+                "augmentation": "Augmentation",
+                "selection": "Selected by",
+                "split_id": "Split ID",
+                "accuracy": "Accuracy",
+                "macro_recall": "Macro recall",
+                "macro_f1": "Macro F1",
+                "recall_left": "Left recall",
+                "recall_right": "Right recall",
+                "validation_samples": "Val N",
+                "source": "Metrics artifact",
+            }
+            widths = {
+                "model": 165,
+                "augmentation": 105,
+                "selection": 105,
+                "split_id": 95,
+                "accuracy": 80,
+                "macro_recall": 95,
+                "macro_f1": 80,
+                "recall_left": 85,
+                "recall_right": 90,
+                "validation_samples": 60,
+                "source": 360,
+            }
+            for column in columns:
+                self.compare_table.heading(column, text=headings[column])
+                self.compare_table.column(
+                    column,
+                    width=widths[column],
+                    minwidth=55,
+                    anchor="w"
+                    if column in {"model", "augmentation", "selection", "split_id", "source"}
+                    else "center",
+                )
+            vertical = ttk_module.Scrollbar(
+                table_frame, orient="vertical", command=self.compare_table.yview
+            )
+            horizontal = ttk_module.Scrollbar(
+                table_frame, orient="horizontal", command=self.compare_table.xview
+            )
+            self.compare_table.configure(
+                yscrollcommand=vertical.set,
+                xscrollcommand=horizontal.set,
+            )
+            self.compare_table.grid(row=0, column=0, sticky="nsew")
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal.grid(row=1, column=0, sticky="ew")
+            table_frame.rowconfigure(0, weight=1)
+            table_frame.columnconfigure(0, weight=1)
+            self.compare_status = tk_module.StringVar(
+                value="Choose a metrics directory and refresh."
+            )
+            ttk_module.Label(tab, textvariable=self.compare_status, foreground="#475467").pack(
+                anchor="w", pady=(7, 0)
+            )
+
+        def _refresh_comparison(self, messagebox_module):
+            try:
+                root = self.compare_root.get().strip()
+                if not root:
+                    raise ValueError("Choose a metrics directory")
+                self.comparison_runs = discover_model_runs([root])
+                self._render_comparison()
+                self.compare_status.set(
+                    f"Loaded {len(self.comparison_runs)} compatible historical run(s)."
+                )
+            except (OSError, TypeError, ValueError, tk.TclError) as exc:
+                messagebox_module.showerror("Could not load model runs", str(exc))
+
+        def _render_comparison(self):
+            if not hasattr(self, "compare_table"):
+                return
+            self.compare_table.delete(*self.compare_table.get_children())
+            runs = sort_model_runs(self.comparison_runs, self.compare_sort.get())
+            for run in runs:
+                self.compare_table.insert(
+                    "",
+                    "end",
+                    values=(
+                        run.model,
+                        run.augmentation,
+                        run.selection_metric,
+                        run.split_id,
+                        f"{run.accuracy:.4f}",
+                        f"{run.macro_recall:.4f}",
+                        f"{run.macro_f1:.4f}",
+                        f"{run.recall_left:.4f}",
+                        f"{run.recall_right:.4f}",
+                        run.validation_samples if run.validation_samples is not None else "—",
+                        run.source,
+                    ),
+                )
+
+        def _export_comparison(self, filedialog_module, messagebox_module):
+            try:
+                if not self.comparison_runs:
+                    raise ValueError("Refresh a directory containing model runs first")
+                output = filedialog_module.asksaveasfilename(
+                    defaultextension=".csv",
+                    filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+                )
+                if not output:
+                    return
+                runs = sort_model_runs(self.comparison_runs, self.compare_sort.get())
+                path = write_comparison_csv(runs, output)
+                self.compare_status.set(f"Exported {len(runs)} runs to {path}")
+            except (OSError, TypeError, ValueError, tk.TclError) as exc:
+                messagebox_module.showerror("Could not export comparison", str(exc))
+
         def _log_panel(self, tk_module, ttk_module, scrolledtext_module):
             tab = ttk_module.Frame(self.notebook, padding=10)
             self.notebook.add(tab, text="Run log")
@@ -460,7 +965,10 @@ def main(argv: list[str] | None = None) -> None:
             ttk_module.Label(controls, text="Pipeline command output", style="Title.TLabel").pack(side="left")
             ttk_module.Button(controls, text="Clear", command=self._clear_log).pack(side="right", padx=3)
             self.stop_button = ttk_module.Button(
-                controls, text="Stop", command=self._stop, state="disabled"
+                controls,
+                text="Stop pipeline",
+                command=lambda: self._stop("pipeline"),
+                state="disabled",
             )
             self.stop_button.pack(side="right", padx=3)
             self.log = scrolledtext_module.ScrolledText(
@@ -523,18 +1031,31 @@ def main(argv: list[str] | None = None) -> None:
             except (OSError, TypeError, ValueError, yaml.YAMLError, tk.TclError) as exc:
                 messagebox_module.showerror("Could not save settings", str(exc))
 
-        def _guard(self, messagebox_module, builder):
+        def _guard(self, messagebox_module, builder, slot="pipeline"):
             try:
-                self._run(builder())
+                self._run(builder(), slot=slot)
             except (OSError, RuntimeError, TypeError, ValueError, tk.TclError) as exc:
                 messagebox_module.showerror("Cannot start", str(exc))
 
-        def _run(self, command: list[str]):
-            if self.process is not None and self.process.poll() is None:
-                raise RuntimeError("Another pipeline command is already running")
-            self._append_log("\n$ " + subprocess.list2cmdline(command) + "\n")
+        def _set_slot_controls(self, slot: str, running: bool) -> None:
+            if slot == "pipeline" and hasattr(self, "stop_button"):
+                self.stop_button.configure(state="normal" if running else "disabled")
+            elif slot == "tensorboard" and hasattr(self, "tensorboard_start_button"):
+                self.tensorboard_start_button.configure(
+                    state="disabled" if running else "normal"
+                )
+                self.tensorboard_stop_button.configure(
+                    state="normal" if running else "disabled"
+                )
+
+        def _run(self, command: list[str], slot: str = "pipeline"):
+            self.processes.ensure_available(slot)
+            label = "TensorBoard" if slot == "tensorboard" else "Pipeline"
+            self._append_log(
+                f"\n[{label}] $ " + subprocess.list2cmdline(command) + "\n"
+            )
             flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-            self.process = subprocess.Popen(
+            process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -542,31 +1063,50 @@ def main(argv: list[str] | None = None) -> None:
                 bufsize=1,
                 creationflags=flags,
             )
-            self.stop_button.configure(state="normal")
+            self.processes.claim(slot, process)
+            self._set_slot_controls(slot, True)
 
             def collect():
-                assert self.process is not None and self.process.stdout is not None
-                for line in self.process.stdout:
-                    self.messages.put(("line", line))
-                code = self.process.wait()
-                self.messages.put(("done", code))
+                assert process.stdout is not None
+                for line in process.stdout:
+                    self.messages.put((slot, "line", line))
+                code = process.wait()
+                self.messages.put((slot, "done", (process, code)))
 
             threading.Thread(target=collect, daemon=True).start()
 
-        def _stop(self):
-            if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
-                self._append_log("Stop requested.\n")
+        def _stop(self, slot: str = "pipeline"):
+            process = self.processes.get(slot)
+            if process is not None and process.poll() is None:
+                process.terminate()
+                label = "TensorBoard" if slot == "tensorboard" else "pipeline"
+                self._append_log(f"[{label}] Stop requested.\n")
+
+        def _open_tensorboard(self, messagebox_module):
+            try:
+                port = int(self.train_tensorboard_port.get())
+                if not 1 <= port <= 65535:
+                    raise ValueError("TensorBoard port must be in [1, 65535]")
+                webbrowser.open(f"http://127.0.0.1:{port}")
+            except (OSError, TypeError, ValueError, tk.TclError) as exc:
+                messagebox_module.showerror("Could not open TensorBoard", str(exc))
+
+        def _close(self):
+            self.processes.terminate_all()
+            self.root.destroy()
 
         def _drain_messages(self):
             try:
                 while True:
-                    kind, value = self.messages.get_nowait()
+                    slot, kind, value = self.messages.get_nowait()
+                    label = "TensorBoard" if slot == "tensorboard" else "Pipeline"
                     if kind == "line":
-                        self._append_log(str(value))
+                        self._append_log(f"[{label}] {value}")
                     else:
-                        self._append_log(f"Process finished with exit code {value}.\n")
-                        self.stop_button.configure(state="disabled")
+                        process, code = value
+                        if self.processes.release(slot, process):
+                            self._set_slot_controls(slot, False)
+                        self._append_log(f"[{label}] finished with exit code {code}.\n")
             except queue.Empty:
                 pass
             self.root.after(100, self._drain_messages)
@@ -583,10 +1123,16 @@ def main(argv: list[str] | None = None) -> None:
             self.log.configure(state="disabled")
 
     root = tk.Tk()
-    App(root)
+    app = App(root)
     if args.smoke_test:
         root.update_idletasks()
         root.update()
+        if len(app._scroll_canvases) != 5:
+            raise RuntimeError("Expected five scrollable workflow tabs")
+        if not all(canvas.cget("yscrollcommand") for canvas in app._scroll_canvases.values()):
+            raise RuntimeError("A workflow tab is missing its vertical scroll command")
+        if not all(canvas.bind("<MouseWheel>") for canvas in app._scroll_canvases.values()):
+            raise RuntimeError("A workflow tab is missing its mouse-wheel binding")
         root.destroy()
         return
     root.mainloop()

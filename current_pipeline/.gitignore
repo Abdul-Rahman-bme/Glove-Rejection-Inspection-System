@@ -3,6 +3,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+.fabric/
+aqtinstall.log
+node_modules/
 *.egg-info/
 build/
 dist/
@@ -12,6 +15,7 @@ data/
 outputs/
 runs/
 checkpoints/
+*_Audit_Export/
 *.pt
 *.pth
 *.onnx

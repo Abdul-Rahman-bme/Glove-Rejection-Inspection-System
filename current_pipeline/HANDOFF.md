@@ -2,6 +2,26 @@
 
 This file lets another researcher or AI coding agent continue without access to the original conversation.
 
+## Workstation delivery to the training/factory device
+
+The native Windows C++/Qt Quick client, supervised Python worker and reproducible
+bundle builder are now included. See [`docs/NATIVE_DESKTOP.md`](docs/NATIVE_DESKTOP.md).
+Native and browser inspection both use the shared three-stage live runtime; neither
+source publication nor synthetic verification certifies factory hardware acceptance.
+
+Read [`docs/TODAY_WORKSTATION.md`](docs/TODAY_WORKSTATION.md) before operating the
+upgraded GUI. Code is developed and software-tested separately; the device pulling
+the repository owns the real recordings, CUDA installation, camera, checkpoints
+and Arduino acceptance. Do not copy development `.venv` or generated fixtures.
+The repository includes the `count` tracker's `counter.py` dependency.
+Generic visual inference and recorded videos cannot actuate hardware. Startup
+remains SHADOW; arming is an explicit, attended action after readiness and serial
+checks. Host cancellation cannot recall firmware-delayed commands already sent.
+
+Frontend contract checks are reproducible with Node 22: `npm ci --ignore-scripts`
+then `npm run test:frontend`. Node is only needed for these developer tests, not
+to serve the Python workstation. Python CI includes CPU ML dependencies.
+
 ## Objective
 
 A fixed 1920×1080, 25 FPS camera observes industrial gloves of potentially any color moving through a green-belt lightbox. Source recordings are separated into left-only and right-only streams. The system must:
@@ -36,13 +56,15 @@ Expected data inventory, not stored here:
 - Segmentation preview overlays masks, tight boxes, confidence, candidate count, partial/edge diagnostics, and ambiguity.
 - Real-time detector calibration reuses `ExtractionConfig`/`YoloDetector`, displays size-rejected candidates diagnostically, and saves versioned screenshots.
 - Integer camera sources use verified-frame Windows backend fallback (DirectShow, MSMF, then default) and report the successful stream geometry.
-- Bounded-queue `infer-live` with stale-frame dropping, one classifier call per accepted passage, JSONL output, model warm-up, and rolling runtime metrics.
+- Canonical crops letterbox to the configured output size with neutral padding (`letterbox_fill`, default 114), not the crop median. Offline extraction, video inference, live inference, and Factory Live share `create_event_crop()`.
+- Factory Live browser page: camera scan, checkpoint and config dropdowns, PREVIEW/SHADOW/ARMED, optional trigger-line crossing time, wall-clock timestamps, and an optional serial reject command. Startup is non-actuating. See `docs/GUI.md`.
 - Model factory: TinyCNN, ResNet-18, MobileNetV3-Small, ViT-B/16, Swin-T, ConvNeXt V2 Pico, and DINOv3 ConvNeXt-Tiny. See `docs/CLASSIFIER_MODEL_OPTIONS.md` for roles and pretrained-weight licenses.
-- Source-video-grouped validation split and selectable cross-entropy, weighted-cross-entropy, or recall-hybrid training.
+- Source-video-grouped validation split, selectable loss, and `none`/`standard`/`anti_spurious` chirality-safe augmentation.
+- Optional TensorBoard logging plus architecture-neutral SmoothGrad and occlusion sensitivity overlays for individual classifier decisions.
 - Accuracy, macro recall/balanced accuracy, per-class precision/recall, macro-F1, and confusion matrix output; checkpoints can be selected by right recall.
 - Optional right-class inference threshold shared by image, offline-video, and live modes for the explicit recall/precision trade-off.
 - Explicit CPU/GPU selection, CUDA mixed precision, and loader worker controls.
-- Lightweight Tkinter GUI for paths, common YAML settings, extraction, training, and inference.
+- Responsive Flask/Waitress browser workstation for Layer 1 configuration, extraction, Layer 2 training/inference, concurrent local TensorBoard, explanations, historical split-aware comparison, and authenticated read-only LAN monitoring. The legacy Tkinter app remains under `glove-pipeline-tk` during migration.
 - Synthetic MJPEG integration test and GitHub Actions CI.
 
 ## What is not complete

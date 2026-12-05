@@ -39,6 +39,7 @@ class DetectorConfig:
     yolo_require_masks: bool = False
     yolo_imgsz: int = 640
     yolo_iou: float = 0.50
+    yolo_nms: bool = True
     yolo_max_det: int = 5
     yolo_crop_to_roi: bool = False
     yolo_min_box_area_ratio: float = 0.0
@@ -94,6 +95,7 @@ class EventConfig:
     crop_padding: float = 0.12
     make_square: bool = True
     output_size: int = 256
+    letterbox_fill: int = 114
     crop_mode: str = "bbox"
     save_masks: bool = False
     min_sharpness: float = 0.0
@@ -108,6 +110,18 @@ class EventConfig:
     quality_mask_stability_weight: float = 0.0
     quality_boundary_clearance_weight: float = 0.0
     quality_edge_penalty_weight: float = 0.0
+    trigger_line_enabled: bool = False
+    belt_direction: str = "left_to_right"
+    trigger_line_fraction: float = 0.5
+    tracker_mode: str = "legacy"
+    crop_selector: str = "legacy"
+    low_conf_recovery: bool = False
+    track_low_conf: float = 0.15
+    track_high_conf: float = 0.35
+    new_track_conf: float = 0.45
+    reentry_time_s: float = 0.50
+    trigger_hysteresis_ratio: float = 0.0
+    merge_recovery: bool = False
 
     def __post_init__(self):
         self.validate()
@@ -121,6 +135,10 @@ class EventConfig:
             raise ValueError("track distance and crop padding must be non-negative")
         if self.output_size <= 0:
             raise ValueError("output_size must be positive")
+        if isinstance(self.letterbox_fill, bool) or not isinstance(self.letterbox_fill, int):
+            raise ValueError("letterbox_fill must be an integer")  # noqa: TRY004
+        if not 0 <= self.letterbox_fill <= 255:
+            raise ValueError("letterbox_fill must be in [0, 255]")
         if self.crop_mode not in {"bbox", "masked", "masked_fill"}:
             raise ValueError("crop_mode must be bbox, masked, or masked_fill")
         if self.timing_mode not in {"frames", "time"}:
@@ -139,6 +157,25 @@ class EventConfig:
         )
         if any(weight < 0 for weight in weights):
             raise ValueError("association and quality weights must be non-negative")
+        if self.belt_direction not in {
+            "left_to_right",
+            "right_to_left",
+            "top_to_bottom",
+            "bottom_to_top",
+        }:
+            raise ValueError(
+                "belt_direction must be left_to_right, right_to_left, top_to_bottom, or bottom_to_top"
+            )
+        if not 0.0 <= self.trigger_line_fraction <= 1.0:
+            raise ValueError("trigger_line_fraction must be in [0.0, 1.0]")
+        if self.tracker_mode not in {"legacy", "passage_v2", "count", "bytetrack", "line"}:
+            raise ValueError("tracker_mode must be legacy, passage_v2, count, bytetrack, or line")
+        if self.crop_selector not in {"legacy", "best_frame"}:
+            raise ValueError("crop_selector must be legacy or best_frame")
+        if not 0.0 <= self.track_low_conf <= self.track_high_conf <= self.new_track_conf <= 1.0:
+            raise ValueError("track confidence thresholds must satisfy low <= high <= new <= 1")
+        if self.reentry_time_s < 0 or not 0.0 <= self.trigger_hysteresis_ratio <= 0.25:
+            raise ValueError("reentry time and trigger hysteresis are out of range")
 
 
 @dataclass
@@ -157,10 +194,18 @@ class RuntimeConfig:
     detect_every_n_frames: int = 1
     report_interval_seconds: float = 5.0
     warmup: bool = True
+    stage_pipeline: bool = True
+    classifier_queue_size: int = 8
 
     def __post_init__(self):
         if self.capture_queue_size <= 0:
             raise ValueError("capture_queue_size must be positive")
+        if (
+            isinstance(self.classifier_queue_size, bool)
+            or not isinstance(self.classifier_queue_size, int)
+            or self.classifier_queue_size <= 0
+        ):
+            raise ValueError("classifier_queue_size must be a positive integer")
         if self.detect_every_n_frames <= 0:
             raise ValueError("detect_every_n_frames must be positive")
         if self.report_interval_seconds <= 0:

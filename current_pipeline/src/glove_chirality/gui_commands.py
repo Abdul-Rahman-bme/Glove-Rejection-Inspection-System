@@ -10,6 +10,8 @@ def _required(**values: str) -> None:
 
 
 def _base() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "cli"]
     return [sys.executable, "-m", "glove_chirality.cli"]
 
 
@@ -55,7 +57,14 @@ def train(
     recall_target: str = "right",
     recall_weight: float = 1.0,
     selection_metric: str = "macro_recall",
+    augmentation: str = "standard",
+    tensorboard_logdir: str = "",
+    head_only_epochs: int = 0,
+    backbone_learning_rate: float | None = None,
 ) -> list[str]:
+    from glove_chirality.fine_tuning import fine_tuning_config
+
+    fine_tuning_config(epochs, learning_rate, head_only_epochs, backbone_learning_rate)
     _required(manifest=manifest, output=output)
     command = _base() + [
         "train", "--manifest", manifest, "--output", output,
@@ -67,10 +76,62 @@ def train(
         "--loss", loss, "--recall-target", recall_target,
         "--recall-weight", str(recall_weight),
         "--selection-metric", selection_metric,
+        "--augmentation", augmentation,
     ]
+    if tensorboard_logdir.strip():
+        command.extend(["--tensorboard-logdir", tensorboard_logdir])
+    if head_only_epochs:
+        command.extend(["--head-only-epochs", str(head_only_epochs)])
+    if backbone_learning_rate is not None:
+        command.extend(["--backbone-learning-rate", str(backbone_learning_rate)])
     if amp:
         command.append("--amp")
     return command
+
+
+def explain(
+    image: str,
+    checkpoint: str,
+    output: str,
+    device: str,
+    method: str = "smoothgrad",
+    target_class: str = "predicted",
+) -> list[str]:
+    _required(image=image, checkpoint=checkpoint, output=output)
+    return _base() + [
+        "explain",
+        "--image", image,
+        "--checkpoint", checkpoint,
+        "--output", output,
+        "--device", device,
+        "--method", method,
+        "--target-class", target_class,
+    ]
+
+
+def tensorboard(logdir: str, port: int = 6006) -> list[str]:
+    _required(logdir=logdir)
+    runner = ([sys.executable, "tensorboard"] if getattr(sys, "frozen", False)
+              else [sys.executable, "-m", "tensorboard.main"])
+    return runner + [
+        "--logdir", logdir,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ]
+
+
+def compare_models(
+    input_path: str,
+    output: str,
+    sort_by: str = "recall_right",
+) -> list[str]:
+    _required(input_path=input_path, output=output)
+    return _base() + [
+        "compare-models",
+        "--input", input_path,
+        "--output", output,
+        "--sort-by", sort_by,
+    ]
 
 
 def infer_video(

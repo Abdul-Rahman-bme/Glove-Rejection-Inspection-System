@@ -1,22 +1,66 @@
 # Glove Chirality Pipeline
 
+<!-- GRIP_FACTORY_V6_QUICKSTART_START -->
+## Start here: Factory Live V6 (Windows)
+
+**Want to run GRIP with the selected segmentation and chirality models?** See the [Factory Live V6 Quick Start](docs/FACTORY_V6_QUICKSTART.md) for installation, model downloads, checkpoint verification, launch commands, and safe recorded-video testing.
+
+```powershell
+# After cloning, creating .venv, and installing dependencies per the guide:
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+python .\tools\Final\factory_live_v6_media_foundation.py
+```
+
+**Model files are distributed separately from the Git source**, subject to release approval. Consult the [Releases page](https://github.com/Chippy1520/glove-chirality-pipeline/releases) for approved checkpoints. The V6 standalone GUI is separate from the native Qt and browser workstations documented below. The system is a research prototype; recorded-video/SHADOW validation is required before hardware actuation.
+
+<!-- GRIP_FACTORY_V6_QUICKSTART_END -->
+
+
 A modular computer-vision framework for turning fixed-camera conveyor videos into **one representative crop per glove passage**, then training or deploying interchangeable **left/right chirality classifiers**.
 
 The central design rule is that dataset creation and deployment call the **same event extractor**. This prevents train/deployment crop skew.
 
 For project continuation, read [`HANDOFF.md`](HANDOFF.md). Coding agents should also read [`AGENTS.md`](AGENTS.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/REAL_VIDEO_PLAN.md`](docs/REAL_VIDEO_PLAN.md), [`docs/CAMERA_CALIBRATION.md`](docs/CAMERA_CALIBRATION.md), [`docs/DETECTOR_MODEL_OPTIONS.md`](docs/DETECTOR_MODEL_OPTIONS.md), and [`docs/CLASSIFIER_MODEL_OPTIONS.md`](docs/CLASSIFIER_MODEL_OPTIONS.md).
 
-## Lightweight desktop GUI
+## Native desktop workstation
 
-Launch the Tkinter interface after installation:
+The Windows **C++/Qt Quick native application** and supervised Python worker are in
+`desktop/` and `src/glove_chirality/desktop_worker.py`. It includes inspection,
+extraction/training workflows, comparison and tools, using the shared three-layer
+live pipeline. Build and deployment instructions:
+[`docs/NATIVE_DESKTOP.md`](docs/NATIVE_DESKTOP.md). The Git repository contains
+source and a reproducible bundle builder, not a prebuilt installer or model weights.
+
+## Browser workstation
+
+For the device pulling the repository to train and operate the factory,
+follow [`docs/TODAY_WORKSTATION.md`](docs/TODAY_WORKSTATION.md): target installation,
+resource validation, extraction/audit, training, recorded-video testing, SHADOW
+and attended ARMED acceptance. Development test outputs are not deployment inputs.
+
+Launch the responsive browser workstation after installation:
 
 ```bash
 glove-pipeline-gui
 ```
 
-It provides file/directory pickers, common extraction-setting editing with YAML load/save, calibration preview, labeled/unlabeled extraction, model/GPU training controls, image/video inference, live logs, and process stopping. It calls the same CLI backend, so GUI and scripted runs remain reproducible. See [`docs/GUI.md`](docs/GUI.md).
+It provides host-only extraction/configuration/training controls, a Factory Live inspection page, concurrent local TensorBoard, image/video/live inference, explanations, historical model comparison, and live logs. Factory Live reuses the same detector, passage processor, and canonical 256Ã—256 letterbox crop; it does not classify every frame. The layout works on desktop, tablet, and mobile. Optional authenticated LAN mode starts a separate read-only viewer on port `8766` and displays its QR code on the host; that application has no mutation, filesystem, raw-log, TensorBoard, actuator, or Factory Live start routes. The controller remains loopback-only on port `8765`. See [`docs/GUI.md`](docs/GUI.md).
+
+```bash
+# Optional read-only viewer for other devices on the same trusted LAN
+glove-pipeline-gui --lan
+# Optional custom viewer port
+glove-pipeline-gui --lan --lan-port 8877
+```
 
 ## Pipeline
+
+Live execution uses **Layer 1 segmentation â†’ Layer 2 ordered tracking/cropping â†’
+Layer 3 chirality classification/output**, with a separate latest-only presentation
+worker. The detector no longer owns passage/crop work. Existing checkpoints, crop
+semantics and FP32 defaults remain compatible. See
+[`docs/THREE_STAGE_PIPELINE.md`](docs/THREE_STAGE_PIPELINE.md) for queue/fault behavior,
+first-worker measurements and their real-time acceptance limits.
 
 ```text
 camera / video
@@ -54,7 +98,8 @@ Offline extraction, offline video inference, and live inference all use the same
 - Optional separate polygon JSON files via `event.save_masks`; ordinary CSV files never embed large polygons.
 - Fixed-size, aspect-preserving crop export (`256x256` by default) shared by dataset, offline inference, and live inference.
 - Grouped train/validation split by source video to prevent adjacent-event leakage.
-- Interchangeable `tiny_cnn`, `resnet18`, `mobilenet_v3_small`, and `vit_b_16` classifiers.
+- Interchangeable `tiny_cnn`, `resnet18`, `mobilenet_v3_small`, `vit_b_16`, `swin_t`, `convnextv2_pico`, `dinov3_convnext_tiny`, and `dinov3_vit_small` classifiers.
+- Optional TensorBoard metrics, `none`/`standard`/`anti_spurious` augmentation policies, and per-image SmoothGrad or occlusion-sensitivity explanation overlays.
 - Image inference and full video-to-event-to-prediction deployment commands.
 - `infer-live` with bounded latest-frame capture, stale-frame dropping, model warm-up, rolling performance metrics, and JSONL event output; classification runs once per accepted passage.
 - Synthetic-video integration test because real recordings are not in this repository.
@@ -129,12 +174,12 @@ Output:
 
 ```text
 data/chirality_v1/
-├── images/
-│   ├── left/*.jpg
-│   └── right/*.jpg
-├── masks/*.json          # only when event.save_masks=true
-├── manifest.csv          # accepted crops used by classifier training
-└── event_report.csv      # accepted and rejected passage outcomes
+â”œâ”€â”€ images/
+â”‚   â”œâ”€â”€ left/*.jpg
+â”‚   â””â”€â”€ right/*.jpg
+â”œâ”€â”€ masks/*.json          # only when event.save_masks=true
+â”œâ”€â”€ manifest.csv          # accepted crops used by classifier training
+â””â”€â”€ event_report.csv      # accepted and rejected passage outcomes
 ```
 
 The crops are independent ordinary images and may be copied into any other workflow. `manifest.csv` records accepted-event provenance, source frame/time, full-frame box, detector confidence, segmentation usage/area/fill ratio, candidate count, crop reference, quality, and config hash. `event_report.csv` separates accepted passages from `multiple_candidates`, `partial`, `track_lost`, `insufficient_confirmation`, `low_sharpness`, and end-of-stream rejections. Rejected outcomes never reach the classifier.
@@ -173,7 +218,7 @@ glove-pipeline train \
   --output checkpoints/resnet18_best.pt
 ```
 
-Choices: `tiny_cnn`, `resnet18`, `mobilenet_v3_small`, `vit_b_16`.
+Choices: `tiny_cnn`, `resnet18`, `mobilenet_v3_small`, `vit_b_16`, `swin_t`, `convnextv2_pico`, `dinov3_convnext_tiny`, `dinov3_vit_small`. See [classifier options](docs/CLASSIFIER_MODEL_OPTIONS.md) for implementation identifiers and pretrained-weight licenses.
 
 `--device auto` uses CUDA when available; `cpu`, `cuda`, and `cuda:N` are explicit alternatives. `--amp` enables CUDA mixed precision. The split is by **source video**, not random images. Horizontal flipping is intentionally absent because a reflection can alter chirality semantics.
 
@@ -191,6 +236,42 @@ glove-pipeline train \
 ```
 
 The metrics sidecar records accuracy, macro recall/balanced accuracy, per-class precision and recall, macro-F1, and the confusion matrix. Increasing the recall penalty is not a substitute for source-grouped validation.
+
+### Optional staged fine-tuning
+
+```bash
+glove-pipeline train --manifest data/chirality_v1/manifest.csv \
+  --model dinov3_vit_small --epochs 20 --head-only-epochs 5 \
+  --learning-rate 0.001 --backbone-learning-rate 0.0001 \
+  --output checkpoints/dinov3_staged.pt
+```
+
+`--epochs` is the **total**: this example trains only the classification head for
+5 epochs, then all parameters for 15 epochs. The backbone is in evaluation mode
+during warm-up (including BatchNorm buffers/dropout). The head retains its learned
+weights and AdamW state when the backbone is unfrozen. `--learning-rate` remains
+the head LR; the backbone LR must be positive and strictly smaller. If omitted in
+staged mode, it defaults to one tenth of the head LR. Head-only epochs must be an
+integer from zero through total epochs minus one; total epochs must be positive.
+All LRs must be finite and positive.
+
+The default (`--head-only-epochs 0`, no backbone LR) preserves ordinary full-model
+training at one LR. Supplying just a backbone LR enables differential LRs from
+epoch one without freezing. Both Tk and browser training forms expose these options.
+Checkpoint metadata, the metrics JSON history, and TensorBoard record the config,
+stage and effective LRs (backbone LR zero while frozen). Checkpoint selection still
+compares **all** epochs, so the best checkpoint may come from warm-up. This is an
+optional experiment, not evidence of improved real-world accuracy.
+
+### Already locked train/validation directories
+
+For an existing explicit-split benchmark, use
+`python scripts/train_layer2_explicit_split.py --help` rather than creating a new
+grouped split in the standard trainer. The maintained entry point exposes staged
+fine-tuning, explicit precision controls, split-integrity checks and failure
+diagnostics. See [explicit-split recovery](docs/EXPLICIT_SPLIT_TRAINING.md).
+Use fresh output paths and preserve the original experiment; a saved checkpoint
+is not evidence that a collapsed classifier recovered.
 
 ## 5. Inference
 
@@ -245,7 +326,7 @@ The capture thread uses a bounded queue and discards stale frames instead of acc
 
 ## Production YOLO11n-seg configuration
 
-The detector is deliberately single-class (`class 0 = glove`); chirality remains downstream. In the GUI, open **Extraction settings**, browse to the collaborator's trained `best.pt` under **Layer 1 — custom YOLO segmentation**, and save the configuration. Selection automatically switches the backend to YOLO, sets class 0, requires masks, and enables ROI-only inference. The checkpoint selected later on the **Inference** tab is a different Layer-2 model: it classifies the accepted crop as left/right.
+The detector is deliberately single-class (`class 0 = glove`); chirality remains downstream. In the GUI, open **Extraction settings**, browse to the collaborator's trained `best.pt` under **Layer 1 â€” custom YOLO segmentation**, and save the configuration. Selection automatically switches the backend to YOLO, sets class 0, requires masks, and enables ROI-only inference. The checkpoint selected later on the **Inference** tab is a different Layer-2 model: it classifies the accepted crop as left/right.
 
 A complete YAML example is committed at [`configs/production.yaml`](configs/production.yaml):
 
@@ -283,11 +364,11 @@ event:
 
 Keep `crop_mode: bbox` until a source-grouped experiment demonstrates that `masked` or `masked_fill` improves held-out performance. Compare modes with exactly the same source/session splits; crop mode is part of the extraction config hash.
 
-For the fixed GRIP Aug-27 camera, [`configs/grip_aug27_seed.yaml`](configs/grip_aug27_seed.yaml) records the measured `0.03–0.40` full-frame bbox-area gate. The gate runs after ROI coordinates are restored and before trigger/event logic, so physically tiny or oversized YOLO detections cannot become events or crops. These values are camera-specific and must be remeasured after changing camera position, lens, zoom, resolution, or ROI.
+For the fixed GRIP Aug-27 camera, [`configs/grip_aug27_seed.yaml`](configs/grip_aug27_seed.yaml) records the measured `0.03â€“0.40` full-frame bbox-area gate. The gate runs after ROI coordinates are restored and before trigger/event logic, so physically tiny or oversized YOLO detections cannot become events or crops. These values are camera-specific and must be remeasured after changing camera position, lens, zoom, resolution, or ROI.
 
-The GRIP config also uses `crop_padding: 0.0` and `make_square: false`. The source crop therefore follows the selected mask-derived detection bbox rather than a padded square that may include a nearby glove. The source crop can have variable width and height; `_letterbox()` still creates a fixed 256×256 classifier input without aspect-ratio distortion. If another glove remains visible inside the selected rectangle, evaluate `masked` or `masked_fill` to retain only the selected instance polygon. Simultaneous/touching instances remain ambiguous and are rejected when `reject_multiple_detections: true`.
+The GRIP config also uses `crop_padding: 0.0` and `make_square: false`. The source crop therefore follows the selected mask-derived detection bbox rather than a padded square that may include a nearby glove. The source crop can have variable width and height; `_letterbox()` still creates a fixed 256Ã—256 classifier input without aspect-ratio distortion. If another glove remains visible inside the selected rectangle, evaluate `masked` or `masked_fill` to retain only the selected instance polygon. Simultaneous/touching instances remain ambiguous and are rejected when `reject_multiple_detections: true`.
 
-For a moved/current camera, preserve the Aug-27 config and calibrate [`configs/grip_current_camera.yaml`](configs/grip_current_camera.yaml) with `python scripts/realtime_detector_calibration.py --camera 0 --config configs/grip_current_camera.yaml`. The current-camera file is intentionally safe-but-uncalibrated (`roi` full frame and size gate `0.0–1.0`) until real measurements replace those values. See the [camera calibration guide](docs/CAMERA_CALIBRATION.md) for Windows backend fallback, diagnostic rejected boxes, hard-negative annotation, versioning, and model provenance.
+For a moved/current camera, preserve the Aug-27 config and calibrate [`configs/grip_current_camera.yaml`](configs/grip_current_camera.yaml) with `python scripts/realtime_detector_calibration.py --camera 0 --config configs/grip_current_camera.yaml`. The current-camera file is intentionally safe-but-uncalibrated (`roi` full frame and size gate `0.0â€“1.0`) until real measurements replace those values. See the [camera calibration guide](docs/CAMERA_CALIBRATION.md) for Windows backend fallback, diagnostic rejected boxes, hard-negative annotation, versioning, and model provenance.
 
 ## Swapping components
 

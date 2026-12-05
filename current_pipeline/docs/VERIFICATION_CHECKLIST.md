@@ -146,6 +146,18 @@ Use `pytest`; parameterize frame-boundary cases and seed random/property tests.
 - [ ] Low-confidence, tie, NaN, infinity, malformed output, and unknown-model-version cases reject safely.
 - [ ] Batch and single-event inference return identical scores within numerical tolerance and preserve event ordering.
 
+### 3.6 Browser workstation and LAN boundary
+
+- [ ] Host requests can load validated YAML, browse host paths, and launch only allowlisted typed CLI actions.
+- [ ] Host controls reject non-loopback peers and untrusted Host/Origin values.
+- [ ] LAN mode is opt-in; unauthenticated LAN API requests are rejected and the token is never placed in an HTTP query string.
+- [ ] The private-interface LAN app registers only shell, health, sanitized state, and redacted comparison routes.
+- [ ] The host-only QR decodes to the exact fragment-token viewer URL and its endpoint is absent from the LAN route table.
+- [ ] Pipeline and TensorBoard process slots remain independent, atomically reject duplicate starts, retain bounded logs, and release after completion.
+- [ ] TensorBoard rejects missing log directories and occupied ports before launch and remains loopback-only.
+- [ ] Desktop and narrow viewport captures have no horizontal clipping; comparison tables retain intentional horizontal scrolling.
+- [ ] Checkbox controls expose keyboard focus and render selected state with an explicit ✓ tick.
+
 ---
 
 ## 4. Integration and end-to-end tests
@@ -160,6 +172,9 @@ Use `pytest`; parameterize frame-boundary cases and seed random/property tests.
 
 ### 4.2 Deployment path
 
+- [ ] Layer 1 iterations verify the four/nineteen black-glove videos; approximately every fifth iteration and before final acceptance, verify the fifty-five-glove video with its matching green weights/config. Check content hashes, not filenames alone.
+- [ ] Strict crossing mode reports `born_past_line` and `lost_before_trigger` as explicit rejections; startup/EOF gloves without observed crossings do not receive fallback crops or inflate accepted counts.
+- [ ] FP16 acceptance audits missed/duplicate passages and actual crop contents against FP32; startup/EOF boundary failures remain explicit, and extraction accuracy is not presented as chirality accuracy.
 - [ ] Bounded live capture never exceeds its configured queue, reports stale-frame drops, and classifies exactly once per accepted passage rather than once per frame.
 - [ ] Live JSONL/event callbacks contain full-frame geometry, detector/config/model metadata, confidence, timing, and no prediction for rejected passages.
 - [ ] Runtime-only display/reporting/queue/warm-up settings do not alter the extraction config hash; detection frequency and crop semantics do.
